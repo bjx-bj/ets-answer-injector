@@ -189,3 +189,42 @@ CI 说明（.github/workflows/build-ipa.yml）：
 另外一条结构性结论：容器父目录 `/var/mobile/Containers/Data/Application` **本身拿不到扩展**
 （containermanagerd 只对"容器根"签发 token），所以"先列父目录"这条路不存在，必须靠 ② 或 ③。
 
+---
+
+## 12. 1.0.2：为什么「扫描完还是找不到」
+
+1.0.1 的枚举仍然会 0 结果，因为 `fsid` 取错了卷：
+
+- `fsgetpath()` 只对**同一个文件系统**有效。E听说 的容器在 **data 卷**（`/private/var`），
+  而 `/` 是只读系统卷（`/System/Volumes/...` 那套），fsid 完全不同。
+- 目标目录 `/private/var/mobile/Containers/Data/Application` 本身 `statfs()` 会被沙盒拒绝，
+  于是 1.0.1 的兜底退到了 `"/"` → 扫的是系统卷 → 一个都找不到。
+- 1.0.2 改成用**自己容器的路径**（`NSHomeDirectory()`，必然在 data 卷、必然可 stat）取 fsid；
+  并且在 `pathleak.m` 里删掉了 `"/"` 兜底，宁可报错也不静默返回 0。
+
+### worse_query 返回码对照
+
+日志里 `worse_query(<path>) -> <code>` 直接说明问题在哪：
+
+| 返回码 | 含义 | 处理 |
+|---|---|---|
+| `-1` | 拿不到 App Group 容器 | 签名没保留 `group.com.ets.injector`（免费证书 / 某些签名工具会丢）。换 TrollStore 或带 App Group 的 profile |
+| `-2` | `libsystem_containermanager.dylib` 打不开或符号缺失 | 系统版本不支持（iOS 27.3 beta 2 起 Apple 已修补） |
+| `-4` | 无法在 App Group 的 `Library/Caches` 建符号链接 | 另一个 App 共用同一 group 并占用了该目录 |
+| `-5` | containermanagerd 拒绝查询 | **路径不是容器根**，或该系统版本已修补 |
+| `-6` | 内核没签发 extension | 权限/策略问题，通常同 `-5` |
+| `-255` | `lstat()` 被拒 | 已自动用 `create_dir=true` 重试 |
+| `>=0` | 成功 | 后面看容器标识是否等于 `com.ets100.ets` |
+
+### 手动路径
+
+如果 ②③ 都不行，直接贴：
+
+```
+/private/var/mobile/Containers/Data/Application/1B594407-7F38-4AC3-A636-4FCD78CC3A44
+```
+
+App 里「手动容器路径」→ 应用。这一步会立刻打印 `worse_query(...) -> <code>`，
+据此对照上表即可判断是签名问题还是系统已修补。
+
+

@@ -73,12 +73,17 @@ static void *leak_worker(void *arg) {
 NSArray<NSString *> *pathleak_prefix(NSString *prefix, NSString *fsidProbePath, uint64_t max_inode) {
     if (prefix.length == 0 || fsidProbePath.length == 0 || max_inode < 1) return nil;
 
-    // fsid 取不到时退到数据卷：/ 是只读系统卷，和 /private/var 不是同一个 fsid
+    // fsid 必须来自 data 卷。目标目录本身 statfs 不了（沙盒拒绝），
+    // 调用方通常传自己的容器路径；这里只做 data 卷内的兜底，绝不退到 "/"
+    // （"/" 是只读系统卷，fsid 不同，扫出来必然是 0 个）。
     struct statfs sfs;
     NSString *probe = trim_slashes(fsidProbePath);
     if (statfs(probe.fileSystemRepresentation, &sfs) != 0) {
-        const char *fallbacks[] = { "/private/var/mobile/Containers/Data/Application",
-                                    "/private/var/mobile", "/private/var", "/" };
+        const char *fallbacks[] = {
+            "/private/var/mobile/Containers/Data/Application",
+            "/private/var/mobile",
+            "/private/var",
+        };
         BOOL ok = NO;
         for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
             if (statfs(fallbacks[i], &sfs) == 0) { ok = YES; break; }
