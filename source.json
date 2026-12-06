@@ -19,12 +19,19 @@
       "iconURL": "https://raw.githubusercontent.com/bjx-bj/ets-answer-injector/main/docs/icon.png",
       "tintColor": "#5AA9FF",
       "category": "utilities",
-      "size": 166495,
-      "version": "1.0.5",
-      "versionDate": "2026-12-06T21:40:00Z",
-      "versionDescription": "WQFiles 式 wq_grant：遍历所有 group × 两组 flags，验证 token",
-      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.5/EtsAnswerInjector.ipa",
+      "size": 191484,
+      "version": "1.0.6",
+      "versionDate": "2026-12-06T21:50:00Z",
+      "versionDescription": "试卷列表 + 本地库诊断 + 标记完成",
+      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.6/EtsAnswerInjector.ipa",
       "versions": [
+        {
+          "version": "1.0.6",
+          "date": "2026-12-06T21:50:00Z",
+          "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.6/EtsAnswerInjector.ipa",
+          "size": 191484,
+          "localizedDescription": "试卷列表 / DB 诊断 / 标记完成"
+        },
         {
           "version": "1.0.5",
           "date": "2026-12-06T21:40:00Z",
