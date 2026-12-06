@@ -152,3 +152,20 @@ App 里四个按钮，按顺序：
 
 `worse_query.m` / `pathleak.m` 来自 GPL-3.0 的 worse_query，本工程整体按 **GPL-3.0** 分发。
 仅用于你自己设备上的研究；改的是别的 App 的数据目录，出事自己负责。
+
+---
+
+## 10. 仓库 / 预编译包 / CI
+
+- 仓库：<https://github.com/bjx-bj/ets-answer-injector>
+- 预编译（未签名 IPA）：<https://github.com/bjx-bj/ets-answer-injector/releases/tag/v1.0.0>
+- 产物：EtsAnswerInjector.ipa，150,343 B，sha256 597a2ae2e6d380d858e743da9a1299a0b00987e43bdb16405656f28cbc2531c9
+
+CI 说明（.github/workflows/build-ipa.yml）：
+
+- 
+uns-on: macos-15 —— **不要用 macos-14**：该标签会解析成 macos-14-arm64-us-default/-xl，
+  个人账号没有这类 larger runner，作业会立刻 cancelled 并报
+  The configuration 'macos-14-arm64-us-xl' is not supported。
+- 免费账号的 macOS 分钟只在**公开仓库**可用；私有仓库会一直 queued。
+- 流程：xcodegen generate → xcodebuild … CODE_SIGNING_ALLOWED=NO → ldid -S → zip → artifact。
