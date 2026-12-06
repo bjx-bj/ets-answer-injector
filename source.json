@@ -6,7 +6,9 @@
   "iconURL": "https://raw.githubusercontent.com/bjx-bj/ets-answer-injector/main/docs/icon.png",
   "headerURL": "",
   "tintColor": "#5AA9FF",
-  "featuredApps": ["com.ets.injector"],
+  "featuredApps": [
+    "com.ets.injector"
+  ],
   "apps": [
     {
       "name": "ETS 注入器",
@@ -17,12 +19,19 @@
       "iconURL": "https://raw.githubusercontent.com/bjx-bj/ets-answer-injector/main/docs/icon.png",
       "tintColor": "#5AA9FF",
       "category": "utilities",
-      "size": 161838,
-      "version": "1.0.3",
-      "versionDate": "2026-12-06T21:30:00Z",
-      "versionDescription": "运行时读取真实 App Group，修正 -1 误判",
-      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.3/EtsAnswerInjector.ipa",
+      "size": 164272,
+      "version": "1.0.4",
+      "versionDate": "2026-12-06T21:35:00Z",
+      "versionDescription": "不需要 App Group：自身容器模式",
+      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.4/EtsAnswerInjector.ipa",
       "versions": [
+        {
+          "version": "1.0.4",
+          "date": "2026-12-06T21:35:00Z",
+          "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.4/EtsAnswerInjector.ipa",
+          "size": 164272,
+          "localizedDescription": "自身容器模式（无需 App Group）"
+        },
         {
           "version": "1.0.3",
           "date": "2026-12-06T21:30:00Z",
