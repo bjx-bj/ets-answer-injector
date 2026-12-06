@@ -23,7 +23,7 @@ jobs:
       - name: Build (device, unsigned)
         run: |
           set -o pipefail
-          xcodebuild \
+          if ! xcodebuild \
             -project EtsAnswerInjector.xcodeproj \
             -scheme EtsAnswerInjector \
             -configuration Release \
@@ -32,7 +32,14 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            build | tail -n 40
+            build > build.log 2>&1; then
+            echo "=== compiler errors ==="
+            grep -nE "error:|fatal error|Failed frontend" build.log | head -40 || true
+            echo "=== last 80 lines ==="
+            tail -n 80 build.log
+            exit 1
+          fi
+          tail -n 10 build.log
 
       - name: Package .ipa
         run: |
