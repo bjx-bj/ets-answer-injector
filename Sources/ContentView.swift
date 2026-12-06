@@ -78,10 +78,17 @@ struct ContentView: View {
                     Slider(value: $engine.maxInode, in: 200_000...12_000_000, step: 200_000)
                 }
             }
+            action("试卷 / 数据库", systemImage: "list.bullet.rectangle") {
+                engine.loadPapers()
+                engine.showPapers = true
+            }
         }
         .padding(.horizontal)
         .padding(.bottom, 8)
         .disabled(engine.busy)
+        .sheet(isPresented: $engine.showPapers) {
+            PapersView(engine: engine)
+        }
     }
 
     private func action(_ title: String, systemImage: String, _ body: @escaping () -> Void) -> some View {

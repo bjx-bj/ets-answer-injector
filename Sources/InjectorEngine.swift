@@ -12,6 +12,8 @@ final class InjectorEngine: ObservableObject {
     @Published var dryRun = true
     @Published var maxInode: Double = 4_000_000
     @Published var manualPath: String = UserDefaults.standard.string(forKey: TargetLocator.manualKey) ?? ""
+    @Published var papers: [PaperBrief] = []
+    @Published var showPapers = false
 
     private(set) var target: TargetApp?
     private(set) var index: AnswerIndex?
@@ -56,15 +58,66 @@ final class InjectorEngine: ObservableObject {
                 let fm = FileManager.default
                 if let zips = try? fm.contentsOfDirectory(atPath: app.zipRoot) {
                     logf("已下载试卷 zip：%ld 个", zips.count)
-                } else {
-                    log("还没下载过试卷（common/zip 不存在）")
                 }
-                if let papers = try? fm.contentsOfDirectory(atPath: app.papersRoot) {
-                    logf("已解压试卷：%ld 个", papers.count)
-                    self.publish { self.packageHint = "\(papers.count) 个试卷包" }
+                if let dirs = try? fm.contentsOfDirectory(atPath: app.documents) {
+                    let userDirs = dirs.filter { $0.count == 32 && $0.allSatisfy { $0.isHexDigit } }
+                    log("用户目录：" + (userDirs.isEmpty ? "无" : userDirs.joined(separator: ", ")))
+                    for dir in userDirs {
+                        let xml = app.documents + "/" + dir + "/xml"
+                        let files = (try? fm.contentsOfDirectory(atPath: xml)) ?? []
+                        log("  \(dir.prefix(8))…/xml：\(files.count) 个文件")
+                    }
                 }
+                self.reloadPapers(app: app)
             } catch {
                 log("定位失败：" + error.localizedDescription)
+            }
+        }
+    }
+
+    private func reloadPapers(app: TargetApp) {
+        let loaded = PaperRepository.load(papersRoot: app.papersRoot)
+        let briefs = loaded.map { paper -> PaperBrief in
+            let kinds = Set(paper.template.sections.map { $0.name }).sorted().joined(separator: "/")
+            return PaperBrief(id: paper.template.folder,
+                              title: "模板 " + paper.template.folder.prefix(8),
+                              detail: "\(paper.template.sections.count) 个题型 · \(kinds) · \(paper.plan.count) 道题",
+                              score: "总分 \(paper.template.totalScore)")
+        }
+        publish { self.papers = briefs }
+        logf("试卷：%ld 套（见「试卷与数据库」）", briefs.count)
+    }
+
+    func loadPapers() {
+        guard let app = target else { log("先点「定位容器」"); return }
+        reloadPapers(app: app)
+    }
+
+    func inspectDatabase() {
+        let dryRun = self.dryRun
+        run("查看本地库") { [weak self] in
+            guard let self = self, let app = self.target else { log("先点「定位容器」"); return }
+            let db = DBPatcher(documents: app.documents, dryRun: dryRun)
+            let files = db.databaseFiles()
+            if files.isEmpty { log("Documents 下没找到 .db / .sqlite") }
+            for path in files {
+                DBInspector(dbPath: path, dryRun: dryRun).report()
+            }
+        }
+    }
+
+    func markAllFinished() {
+        let dryRun = self.dryRun
+        run("标记为已完成") { [weak self] in
+            guard let self = self, let app = self.target else { log("先点「定位容器」"); return }
+            let files = DBPatcher(documents: app.documents, dryRun: dryRun).databaseFiles()
+            var total = 0
+            for path in files {
+                total += DBInspector(dbPath: path, dryRun: dryRun).markAllFinished()
+            }
+            logf("合计更新 %ld 行%@", total, dryRun ? "（dry-run，未落盘）" : "")
+            if !dryRun, total > 0 {
+                log("提示：完全退出并重开 E听说，让它重新读库")
             }
         }
     }
