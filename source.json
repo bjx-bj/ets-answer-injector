@@ -19,11 +19,11 @@
       "iconURL": "https://raw.githubusercontent.com/bjx-bj/ets-answer-injector/main/docs/icon.png",
       "tintColor": "#5AA9FF",
       "category": "utilities",
-      "size": 191484,
-      "version": "1.0.6",
-      "versionDate": "2026-12-06T21:50:00Z",
-      "versionDescription": "试卷列表 + 本地库诊断 + 标记完成",
-      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.6/EtsAnswerInjector.ipa",
+      "size": 193804,
+      "version": "1.0.7",
+      "versionDate": "2026-12-06T21:58:00Z",
+      "versionDescription": "试卷按钮移到工具栏；解除卡死；版本日志",
+      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.7/EtsAnswerInjector.ipa",
       "versions": [
         {
           "version": "1.0.6",
