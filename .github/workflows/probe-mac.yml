@@ -1,8 +1,0 @@
-name: probe-mac
-on:
-  workflow_dispatch:
-jobs:
-  ping:
-    runs-on: macos-13
-    steps:
-      - run: sw_vers
