@@ -1,0 +1,47 @@
+name: EtsAnswerInjector
+
+options:
+  bundleIdPrefix: com.ets.injector
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    CLANG_ENABLE_MODULES: YES
+    ALWAYS_SEARCH_USER_PATHS: NO
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+
+targets:
+  EtsAnswerInjector:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ets.injector
+        PRODUCT_NAME: EtsAnswerInjector
+        INFOPLIST_FILE: Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
+        CODE_SIGN_ENTITLEMENTS: EtsAnswerInjector.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        OTHER_LDFLAGS:
+          - "-lsqlite3"
+    dependencies:
+      - sdk: libsqlite3.tbd
+
+schemes:
+  EtsAnswerInjector:
+    build:
+      targets:
+        EtsAnswerInjector: all
+    run:
+      config: Release
+    archive:
+      config: Release

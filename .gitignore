@@ -1,0 +1,15 @@
+# XcodeGen / Xcode 产物
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+*.ipa
+Payload/
+
+# macOS
+.DS_Store
+
+# 本地样本 / 逆向产物
+papers/
+*.zip
+!/.github/**/*.zip
