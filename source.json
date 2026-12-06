@@ -1,0 +1,44 @@
+{
+  "name": "ETS Tools",
+  "identifier": "com.bjxue.ets-tools",
+  "subtitle": "E听说 试卷答案注入器",
+  "description": "用 worse_query 沙盒逃逸读取 E听说中学（com.ets100.ets）的试卷包，按 res.json / content.json 解析出标准答案，注入作答记录。\n\n必须由 AltStore / SideStore 安装：它们会自动为 App 创建 App Group，worse_query 依赖这个 group 才能拿到沙盒扩展。Sideloadly + 免费 Apple ID 通常不带 App Group，装上会报 worse_query -> -1。\n\n系统支持：iOS 26.0–26.7.2，或 iOS 27.0 到 27.3 beta 1（build 24C5037i）。27.3 beta 2（24C5049d）起 Apple 已修补 worse_query。",
+  "iconURL": "https://raw.githubusercontent.com/bjx-bj/ets-answer-injector/main/docs/icon.png",
+  "headerURL": "",
+  "tintColor": "#5AA9FF",
+  "featuredApps": ["com.ets.injector"],
+  "apps": [
+    {
+      "name": "ETS 注入器",
+      "bundleIdentifier": "com.ets.injector",
+      "developerName": "bjxue",
+      "subtitle": "读取试卷包 / 注入答案",
+      "localizedDescription": "worse_query 沙盒逃逸 + 试卷解析 + 答案注入。安装后先点「定位容器」，日志会打印实际拿到的 App Group；显示「没有」就说明签名没给，换 AltStore 重装。",
+      "iconURL": "https://raw.githubusercontent.com/bjx-bj/ets-answer-injector/main/docs/icon.png",
+      "tintColor": "#5AA9FF",
+      "category": "utilities",
+      "size": 161838,
+      "version": "1.0.3",
+      "versionDate": "2026-12-06T21:30:00Z",
+      "versionDescription": "运行时读取真实 App Group，修正 -1 误判",
+      "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.3/EtsAnswerInjector.ipa",
+      "versions": [
+        {
+          "version": "1.0.3",
+          "date": "2026-12-06T21:30:00Z",
+          "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.3/EtsAnswerInjector.ipa",
+          "size": 161838,
+          "localizedDescription": "运行时读取真实 App Group；容器定位改为 LaunchServices + fsgetpath（/private/var 与 data 卷 fsid 修正）"
+        },
+        {
+          "version": "1.0.2",
+          "date": "2026-12-06T21:05:00Z",
+          "downloadURL": "https://github.com/bjx-bj/ets-answer-injector/releases/download/v1.0.2/EtsAnswerInjector.ipa",
+          "size": 161110,
+          "localizedDescription": "fsid 改为取自自身容器，修复枚举 0 结果"
+        }
+      ]
+    }
+  ],
+  "news": []
+}
