@@ -46,6 +46,7 @@ final class InjectorEngine: ObservableObject {
         let maxInode = UInt64(self.maxInode)
         run("定位 E听说中学 容器") { [weak self] in
             guard let self = self else { return }
+            EscapeSession.shared.logGroups()
             do {
                 let app = try TargetLocator().locate(maxInode: maxInode)
                 self.target = app

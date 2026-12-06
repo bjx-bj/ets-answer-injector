@@ -227,4 +227,52 @@ CI 说明（.github/workflows/build-ipa.yml）：
 App 里「手动容器路径」→ 应用。这一步会立刻打印 `worse_query(...) -> <code>`，
 据此对照上表即可判断是签名问题还是系统已修补。
 
+---
+
+## 13. 1.0.3：`-1` 不是路径问题，是 App Group
+
+日志：
+
+```
+worse_query(/var/.../Application/1B594407-...) -> -1 App Group 容器取不到
+```
+
+`-1` 唯一含义：`containerURLForSecurityApplicationGroupIdentifier:` 返回 nil。
+路径对不对都无关，worse_query 第一步就没走通。
+
+### 两个原因
+
+1. **签名没给 App Group**。entitlements 里写 `com.apple.security.application-groups` 只是"申请"，
+   最终以描述文件/签名工具给的为准。
+2. **名字被改写**。AltStore / SideStore / Sideloadly / ESign 等会把你写的 group 换成它自己那套
+   （常见 `group.<TeamID>.<bundleid>`）。硬编码 `group.com.ets.injector` 去查 → nil → -1。
+
+所以 1.0.3 改成**运行时读取实际 entitlements**：
+
+```objc
+SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+CFTypeRef v = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.application-groups"), NULL);
+```
+
+日志开头现在会打印：
+
+```
+App Group：group.XXXXXXXX.com.ets.injector        ← 有，用这个
+App Group：**没有**（签名没给 …）                  ← 没有，换签名方式
+```
+
+### 签名方式对照
+
+| 方式 | App Group | 备注 |
+|---|---|---|
+| Sideloadly + 免费 Apple ID | 通常 **没有** | 这是最常见的 `-1` 来源 |
+| Sideloadly + 付费账号 | 有 | 已验证可行 |
+| AltStore / SideStore（免费或付费 Apple ID） | 有 | 会自己创建 App Group |
+| ESign / Feather + .p12 | 取决于描述文件 | 通配符 App ID 无法带 App Group |
+| 自有开发者账号 | 有 | 需在 App ID 上勾 App Groups capability |
+| TrollStore | 有（任意 entitlement） | iOS 26 无 TrollStore |
+
+装完 1.0.3 后，日志第一行就是实际 group；把那一行发我即可确认。
+
+
 

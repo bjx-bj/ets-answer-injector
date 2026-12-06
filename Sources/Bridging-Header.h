@@ -9,5 +9,6 @@
 #import "worse_query.h"
 #import "pathleak.h"
 #import "LaunchServicesLookup.h"
+#import "WQEntitlements.h"
 
 #endif /* Bridging_Header_h */
