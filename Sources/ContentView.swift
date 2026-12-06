@@ -43,6 +43,17 @@ struct ContentView: View {
 
             Toggle("演练模式（dry-run，不落盘）", isOn: $engine.dryRun)
                 .font(.caption)
+
+            HStack(spacing: 6) {
+                TextField("手动容器路径（/private/var/…/Application/<UUID>）", text: $engine.manualPath)
+                    .font(.system(size: 10, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                Button("应用") { engine.applyManualPath() }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+            }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)

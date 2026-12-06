@@ -163,9 +163,29 @@ App 里四个按钮，按顺序：
 
 CI 说明（.github/workflows/build-ipa.yml）：
 
-- 
-uns-on: macos-15 —— **不要用 macos-14**：该标签会解析成 macos-14-arm64-us-default/-xl，
-  个人账号没有这类 larger runner，作业会立刻 cancelled 并报
-  The configuration 'macos-14-arm64-us-xl' is not supported。
+- `runs-on: macos-15` —— **不要用 `macos-14`**：该标签会解析成 `macos-14-arm64-us-default`/`-xl`，
+  个人账号没有这类 larger runner，作业会立刻 `cancelled` 并报
+  `The configuration 'macos-14-arm64-us-xl' is not supported`。
 - 免费账号的 macOS 分钟只在**公开仓库**可用；私有仓库会一直 queued。
 - 流程：xcodegen generate → xcodebuild … CODE_SIGNING_ALLOWED=NO → ldid -S → zip → artifact。
+
+---
+
+## 11. 容器定位（1.0.1 修正「扫了 0 个容器」）
+
+第一版一直报 0 个，是两个 bug 叠在一起：
+
+1. **`fsgetpath` 返回真实路径** `/private/var/...`，而前缀写的是 `/var/...` → `strncmp` 永远不匹配。
+2. 回退分支用 `statfs("/")` 取 fsid，但 `/` 是只读系统卷、App 容器在 **data 卷**，fsid 不同 → 一个都扫不到。
+
+现在的顺序（前一步成功就不往下走）：
+
+| 步骤 | 手段 | 说明 |
+|---|---|---|
+| ① | 手动路径 | 设置里填 `/private/var/mobile/Containers/Data/Application/<UUID>`，排查用 |
+| ② | **LaunchServices** | `LSApplicationProxy applicationProxyForIdentifier:` → `dataContainerURL`；失败再走 `LSApplicationWorkspace.allApplications`。iOS 26 一条调用即得，做法取自 WQFiles（kolbicz/WQFiles，GPL-3.0） |
+| ③ | `fsgetpath` 枚举 | 前缀统一成 `/private/var/...`；fsid 从 `/private/var/mobile/Containers/Data/Application` 取，失败退 `/private/var` |
+
+另外一条结构性结论：容器父目录 `/var/mobile/Containers/Data/Application` **本身拿不到扩展**
+（containermanagerd 只对"容器根"签发 token），所以"先列父目录"这条路不存在，必须靠 ② 或 ③。
+

@@ -28,6 +28,16 @@ static NSString *trim_slashes(NSString *path) {
     return dir;
 }
 
+/// fsgetpath() 返回的是真实路径：/var/... 会显示成 /private/var/...
+/// 前缀不归一化就永远匹配不上（这正是"扫了 0 个容器"的原因之一）。
+static NSString *normalize_prefix(NSString *path) {
+    NSString *dir = trim_slashes(path);
+    if ([dir isEqualToString: @"/var"] || [dir hasPrefix: @"/var/"]) {
+        dir = [@"/private" stringByAppendingString: dir];
+    }
+    return dir;
+}
+
 typedef struct {
     fsid_t fsid;
     char prefix[PATH_MAX];
@@ -63,11 +73,21 @@ static void *leak_worker(void *arg) {
 NSArray<NSString *> *pathleak_prefix(NSString *prefix, NSString *fsidProbePath, uint64_t max_inode) {
     if (prefix.length == 0 || fsidProbePath.length == 0 || max_inode < 1) return nil;
 
+    // fsid 取不到时退到数据卷：/ 是只读系统卷，和 /private/var 不是同一个 fsid
     struct statfs sfs;
-    if (statfs(trim_slashes(fsidProbePath).fileSystemRepresentation, &sfs) != 0) return nil;
+    NSString *probe = trim_slashes(fsidProbePath);
+    if (statfs(probe.fileSystemRepresentation, &sfs) != 0) {
+        const char *fallbacks[] = { "/private/var/mobile/Containers/Data/Application",
+                                    "/private/var/mobile", "/private/var", "/" };
+        BOOL ok = NO;
+        for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+            if (statfs(fallbacks[i], &sfs) == 0) { ok = YES; break; }
+        }
+        if (!ok) return nil;
+    }
 
     char prefix_buffer[PATH_MAX];
-    NSString *dir = trim_slashes(prefix);
+    NSString *dir = normalize_prefix(prefix);
     if (![dir getFileSystemRepresentation: prefix_buffer maxLength: sizeof(prefix_buffer)]) return nil;
     size_t prefix_length = strlen(prefix_buffer);
     if (prefix_length == 1 && prefix_buffer[0] == '/') prefix_length = 0;

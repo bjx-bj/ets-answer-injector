@@ -11,6 +11,7 @@ final class InjectorEngine: ObservableObject {
     @Published var busy = false
     @Published var dryRun = true
     @Published var maxInode: Double = 4_000_000
+    @Published var manualPath: String = UserDefaults.standard.string(forKey: TargetLocator.manualKey) ?? ""
 
     private(set) var target: TargetApp?
     private(set) var index: AnswerIndex?
@@ -27,6 +28,18 @@ final class InjectorEngine: ObservableObject {
 
     private func publish(_ block: @escaping () -> Void) {
         DispatchQueue.main.async(execute: block)
+    }
+
+    func applyManualPath() {
+        let trimmed = manualPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: TargetLocator.manualKey)
+            log("已清除手动容器路径")
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: TargetLocator.manualKey)
+            log("手动容器路径已保存：" + trimmed)
+        }
+        locate()
     }
 
     func locate() {
