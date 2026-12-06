@@ -16,12 +16,29 @@ struct ContentView: View {
             .navigationTitle("ETS 注入器")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        log("点按：打开试卷页")
+                        engine.showPapers = true
+                    } label: {
+                        Label("试卷", systemImage: "list.bullet.rectangle")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("清空") { logger.clear() }
+                    HStack(spacing: 12) {
+                        if engine.busy {
+                            Button("解除卡死") { engine.forceIdle() }
+                                .font(.caption2)
+                        }
+                        Button("清空") { logger.clear() }
+                    }
                 }
             }
         }
         .navigationViewStyle(.stack)
+        .sheet(isPresented: $engine.showPapers) {
+            PapersView(engine: engine)
+        }
     }
 
     private var header: some View {
@@ -68,7 +85,6 @@ struct ContentView: View {
             }
             HStack(spacing: 8) {
                 action("3 注入答案", systemImage: "pencil.and.outline") { engine.patchAnswers() }
-                    .disabled(engine.dryRun == false && engine.answerCount == 0)
                 action("4 库改分", systemImage: "sum") { engine.patchDatabase() }
             }
             HStack(spacing: 8) {
@@ -78,17 +94,10 @@ struct ContentView: View {
                     Slider(value: $engine.maxInode, in: 200_000...12_000_000, step: 200_000)
                 }
             }
-            action("试卷 / 数据库", systemImage: "list.bullet.rectangle") {
-                engine.loadPapers()
-                engine.showPapers = true
-            }
         }
         .padding(.horizontal)
         .padding(.bottom, 8)
         .disabled(engine.busy)
-        .sheet(isPresented: $engine.showPapers) {
-            PapersView(engine: engine)
-        }
     }
 
     private func action(_ title: String, systemImage: String, _ body: @escaping () -> Void) -> some View {

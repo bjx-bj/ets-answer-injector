@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// 所有操作都在后台队列跑，@Published 的更新统一切回主线程。
+/// 所有重活都在后台队列跑，@Published 的更新统一切回主线程。
 final class InjectorEngine: ObservableObject {
 
     @Published var containerPath: String = "—"
@@ -17,20 +17,48 @@ final class InjectorEngine: ObservableObject {
 
     private(set) var target: TargetApp?
     private(set) var index: AnswerIndex?
+    private var runToken = 0
+    private var loggedVersion = false
+
+    // MARK: - 基础
+
+    func logVersion() {
+        guard !loggedVersion else { return }
+        loggedVersion = true
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        log("ETS 注入器 v\(version) (\(build))")
+    }
+
+    func forceIdle() {
+        runToken += 1
+        busy = false
+        log("已手动解除 busy")
+    }
 
     private func run(_ title: String, _ work: @escaping () -> Void) {
-        guard !busy else { return }
+        guard !busy else {
+            log("[busy] 上一个操作还没结束，点右上「解除卡死」可强制恢复")
+            return
+        }
         busy = true
+        runToken += 1
+        let token = runToken
         log("── \(title) ──")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             work()
-            DispatchQueue.main.async { self?.busy = false }
+            DispatchQueue.main.async {
+                guard let self = self, self.runToken == token else { return }
+                self.busy = false
+            }
         }
     }
 
     private func publish(_ block: @escaping () -> Void) {
         DispatchQueue.main.async(execute: block)
     }
+
+    // MARK: - 定位
 
     func applyManualPath() {
         let trimmed = manualPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -48,6 +76,7 @@ final class InjectorEngine: ObservableObject {
         let maxInode = UInt64(self.maxInode)
         run("定位 E听说中学 容器") { [weak self] in
             guard let self = self else { return }
+            self.logVersion()
             EscapeSession.shared.logEnvironment()
             do {
                 let app = try TargetLocator().locate(maxInode: maxInode)
@@ -75,6 +104,19 @@ final class InjectorEngine: ObservableObject {
         }
     }
 
+    // MARK: - 试卷
+
+    /// 不占 busy 通道：点开试卷页时立刻可用。
+    func loadPapers() {
+        guard let app = target else {
+            log("还没定位容器，先点「1 定位容器」")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.reloadPapers(app: app)
+        }
+    }
+
     private func reloadPapers(app: TargetApp) {
         let loaded = PaperRepository.load(papersRoot: app.papersRoot)
         let briefs = loaded.map { paper -> PaperBrief in
@@ -85,20 +127,16 @@ final class InjectorEngine: ObservableObject {
                               score: "总分 \(paper.template.totalScore)")
         }
         publish { self.papers = briefs }
-        logf("试卷：%ld 套（见「试卷与数据库」）", briefs.count)
+        logf("试卷：%ld 套", briefs.count)
     }
 
-    func loadPapers() {
-        guard let app = target else { log("先点「定位容器」"); return }
-        reloadPapers(app: app)
-    }
+    // MARK: - 数据库
 
     func inspectDatabase() {
         let dryRun = self.dryRun
         run("查看本地库") { [weak self] in
             guard let self = self, let app = self.target else { log("先点「定位容器」"); return }
-            let db = DBPatcher(documents: app.documents, dryRun: dryRun)
-            let files = db.databaseFiles()
+            let files = DBPatcher(documents: app.documents, dryRun: dryRun).databaseFiles()
             if files.isEmpty { log("Documents 下没找到 .db / .sqlite") }
             for path in files {
                 DBInspector(dbPath: path, dryRun: dryRun).report()
@@ -121,6 +159,8 @@ final class InjectorEngine: ObservableObject {
             }
         }
     }
+
+    // MARK: - 答案
 
     func scan() {
         run("扫描试卷包里的标准答案") { [weak self] in

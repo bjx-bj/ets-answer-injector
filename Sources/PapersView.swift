@@ -45,6 +45,7 @@ struct PapersView: View {
             }
             .navigationTitle("试卷与数据库")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { engine.loadPapers() }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("关闭") { dismiss() }
