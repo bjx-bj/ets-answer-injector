@@ -8,6 +8,7 @@
 
 #import "worse_query.h"
 #import "worse_query_self.h"
+#import "wq_grant.h"
 #import "pathleak.h"
 #import "LaunchServicesLookup.h"
 #import "WQEntitlements.h"
