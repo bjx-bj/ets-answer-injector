@@ -274,5 +274,39 @@ App Group：**没有**（签名没给 …）                  ← 没有，换�
 
 装完 1.0.3 后，日志第一行就是实际 group；把那一行发我即可确认。
 
+---
+
+## 14. 1.0.4：不需要 App Group 的「自身容器模式」
+
+worse_query 必须借一个容器的 `Library/Caches` 做符号链接。原版借的是 **App Group 容器**，
+所以没有 App Group 就 `-1`。但**自己的 app 容器**同样是容器，`Library/Caches` 同样可写：
+
+```
+<self>/Library/Caches  →  symlink(目标容器根)
+container_query(class = 1..9, identifiers = <self bundle id>, part = 3)
+    → containermanagerd 解析 symlink，落到目标
+    → container_copy_sandbox_token() 签发的就是目标路径的 extension
+```
+
+`Sources/worse_query_self.m` 就是这么干的：
+
+- `part = 3` 正好是 `Library/Caches` 那一层；
+- `container_query_set_class` 的枚举值在不同 iOS 版本不一定一样，所以 **class 1..9 全试**；
+- identifier setter 两种都试（`set_group_identifiers` 传 string，`set_identifiers` 传单元素数组）；
+- flags 两个分支都试（`0x0000000800000000` / `0x0000008000000000`）；
+- 每次尝试前后都把 `Library/Caches` 换出去再换回来（`.wqbackup`）。
+
+`EscapeSession.open` 的顺序：**有 group 先走 group，失败自动退到自身容器模式**。
+日志：
+
+```
+自身容器模式可用（无需 App Group）
+worse_query_self(/private/var/.../1B594407-...) -> handle 12  class=7 setter=ids alt=26
+```
+
+如果两种都失败，会打印 `自身容器全部组合失败（最后 -5）：…`，那说明是 MCM 层面拒绝，
+只能换签名方式（AltStore）或降系统。
+
+
 
 
