@@ -135,6 +135,7 @@ int64_t worse_query_self(NSString *target,
                 q_class(q, cls);
                 // group 版上游用的是 xpc_string；普通 identifiers 接口按文档吃数组，
                 // 两种都建好，按 setter 取用。
+                // ARC 下 xpc 对象由编译器管理，不能手动 xpc_release
                 xpc_object_t idsString = xpc_string_create(identifier.UTF8String);
                 xpc_object_t idsArray = xpc_array_create(NULL, 0);
                 xpc_array_append_value(idsArray, xpc_string_create(identifier.UTF8String));
@@ -145,8 +146,6 @@ int64_t worse_query_self(NSString *target,
                 void *result = q_result(q);
                 if (!result) {
                     q_free(q);
-                    xpc_release(idsString);
-                    xpc_release(idsArray);
                     restore_caches(backup);
                     [tried addObject:[NSString stringWithFormat:@"c%llu/%s/alt%d:nil", cls, groupSetter ? "g" : "i", alt]];
                     continue;
@@ -154,8 +153,6 @@ int64_t worse_query_self(NSString *target,
                 char *token = q_token(result);
                 if (!token) {
                     q_free(q);
-                    xpc_release(idsString);
-                    xpc_release(idsArray);
                     restore_caches(backup);
                     [tried addObject:[NSString stringWithFormat:@"c%llu/%s/alt%d:notoken", cls, groupSetter ? "g" : "i", alt]];
                     continue;
@@ -163,8 +160,6 @@ int64_t worse_query_self(NSString *target,
 
                 int64_t handle = consume(token);
                 q_free(q);
-                xpc_release(idsString);
-                xpc_release(idsArray);
                 free(token);
                 restore_caches(backup);
 
