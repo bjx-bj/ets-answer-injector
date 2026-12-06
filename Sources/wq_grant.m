@@ -13,7 +13,7 @@
 //
 
 #import "wq_grant.h"
-#import <Security/Security.h>
+#import "WQEntitlements.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
@@ -62,19 +62,8 @@ static BOOL load_mcm(void) {
     return g_create && g_class && g_groups && g_flags && g_part && g_single && g_free && g_token && g_consume;
 }
 
-static NSArray<NSString *> *app_groups(void) {    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
-    if (!task) return out;
-    CFTypeRef value = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.application-groups"), NULL);
-    CFRelease(task);
-    if (!value) return out;
-    if (CFGetTypeID(value) == CFArrayGetTypeID()) {
-        for (id item in (__bridge NSArray *)value) {
-            if ([item isKindOfClass:[NSString class]]) [out addObject:(NSString *)item];
-        }
-    }
-    CFRelease(value);
-    return out;
+static NSArray<NSString *> *app_groups(void) {
+    return WQApplicationGroups();
 }
 
 /// 把 Caches 换成指向 target 的 symlink；返回备份路径（无则空串），失败返回 nil。
