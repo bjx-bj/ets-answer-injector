@@ -1,11 +1,14 @@
 //
-//  Tweak.m  —— ETSInject v5
+//  Tweak.m  —— ETSInject v6
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
-//  v1: 启动扫 papers、把 paperQuest/homeworkQuest 标完成
-//  v2: hook 试卷页 WebView，注入自动答题 JS
-//  v3: 反检测（隐藏 embedded.mobileprovision + 吞「当前APP存在异常」弹窗）
-//  v4: 不再只依赖某个 VC 的 delegate —— 遍历所有实现 delegate 的类 + 视图树轮询找 WebView
+//  v6 依据真机日志修正了三件事：
+//   1) H5 的题号是 "{stid}_{xtIndex}_{xxIndex}"，不是 .question1 容器；
+//      所以答案要按 stid 精确绑定，而不是按顺序点。
+//   2) 提交按钮的方法在 PaperViewController 上，WebView 的 delegate 却是别的类，
+//      要顺着 parentViewController / 导航栈找到真正的 PaperViewController。
+//   3) 试卷库不在 Documents —— 之前扫到的 27 个库都是日志/个推，paperQuest 表 -1。
+//      改成 Documents + Library 全扫，只报含 paperQuest 的库。
 //
 
 #import <Foundation/Foundation.h>
@@ -17,7 +20,7 @@
 #include <stdlib.h>
 
 static NSString *const kLogName = @"etsinject.log";
-static NSMutableArray<NSString *> *gAnswers;
+static NSMutableDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *gAnswerMap;  // stid -> {xt -> letter}
 static NSMutableSet<NSString *> *gVisitedURLs;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigIMPs;
 
@@ -62,15 +65,14 @@ static NSArray<NSString *> *Children(NSString *dir) {
     return [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL] ?: @[];
 }
 
-#pragma mark - 试卷解析
+#pragma mark - 试卷解析：stid -> {xt -> 答案}
 
-static NSInteger ScanPapers(NSString *docs) {
+static void ScanPapers(NSString *docs) {
     NSString *papers = [docs stringByAppendingPathComponent:@"common/papers"];
-    NSInteger templates = 0, contents = 0;
+    if (!gAnswerMap) gAnswerMap = [NSMutableDictionary dictionary];
+    [gAnswerMap removeAllObjects];
 
-    if (!gAnswers) gAnswers = [NSMutableArray array];
-    [gAnswers removeAllObjects];
-
+    NSInteger templates = 0, contents = 0, total = 0;
     for (NSString *folder in Children(papers)) {
         if ([folder isEqualToString:@"common"]) continue;
         NSString *dir = [papers stringByAppendingPathComponent:folder];
@@ -89,62 +91,91 @@ static NSInteger ScanPapers(NSString *docs) {
         if (![content[@"structure_type"] isEqual:@"collector.choose"]) continue;
 
         NSDictionary *info = content[@"info"];
-        NSArray *xtlist = [info isKindOfClass:[NSDictionary class]] ? info[@"xtlist"] : nil;
-        if (![xtlist isKindOfClass:[NSArray class]]) continue;
+        if (![info isKindOfClass:[NSDictionary class]]) continue;
+        NSString *stid = [info[@"stid"] isKindOfClass:[NSString class]] ? info[@"stid"] : [info[@"stid"] description];
+        NSArray *xtlist = [info[@"xtlist"] isKindOfClass:[NSArray class]] ? info[@"xtlist"] : nil;
+        if (!stid.length || !xtlist) continue;
 
+        NSMutableDictionary *answers = [NSMutableDictionary dictionary];
         for (NSDictionary *xt in xtlist) {
             if (![xt isKindOfClass:[NSDictionary class]]) continue;
-            NSString *answer = xt[@"answer"];
-            if ([answer isKindOfClass:[NSString class]] && answer.length) {
-                [gAnswers addObject:answer];
+            NSString *xh = [xt[@"xt_xh"] description];
+            NSString *ans = xt[@"answer"];
+            if (xh.length && [ans isKindOfClass:[NSString class]] && ans.length) {
+                answers[xh] = [ans uppercaseString];
+                total++;
             }
         }
+        if (answers.count) gAnswerMap[stid] = answers;
     }
 
-    ILog(@"试卷：模板 %ld，内容包 %ld，客观题答案 %ld 条：%@",
-         (long)templates, (long)contents, (long)gAnswers.count,
-         [gAnswers componentsJoinedByString:@","]);
-    return gAnswers.count;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *stid in [gAnswerMap.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *m = gAnswerMap[stid];
+        NSMutableArray *pairs = [NSMutableArray array];
+        for (NSString *xt in [m.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            [pairs addObject:[NSString stringWithFormat:@"%@%@", xt, m[xt]]];
+        }
+        [parts addObject:[NSString stringWithFormat:@"%@{%@}", stid, [pairs componentsJoinedByString:@","]]];
+    }
+    ILog(@"试卷：模板 %ld，内容包 %ld，答案 %ld 条  %@",
+         (long)templates, (long)contents, (long)total, [parts componentsJoinedByString:@" "]);
 }
 
 #pragma mark - 本地库
 
-static NSArray<NSString *> *FindDatabases(NSString *docs) {
+static NSArray<NSString *> *FindDatabases(void) {
     NSMutableArray *out = [NSMutableArray array];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSMutableArray *queue = [NSMutableArray arrayWithObject:docs];
-    NSInteger depth = 0;
+    NSString *home = NSHomeDirectory();
 
-    while (queue.count && depth < 3) {
-        NSMutableArray *next = [NSMutableArray array];
-        for (NSString *dir in queue) {
-            for (NSString *name in Children(dir)) {
-                NSString *path = [dir stringByAppendingPathComponent:name];
-                BOOL isDir = NO;
-                if (![fm fileExistsAtPath:path isDirectory:&isDir]) continue;
-                if (isDir) {
-                    [next addObject:path];
-                } else if ([name hasSuffix:@".db"] || [name hasSuffix:@".sqlite"] || [name hasSuffix:@".sqlite3"]) {
-                    [out addObject:path];
+    NSMutableArray *roots = [NSMutableArray array];
+    [roots addObject:[home stringByAppendingPathComponent:@"Documents"]];
+    [roots addObject:[home stringByAppendingPathComponent:@"Library"]];
+    if ([home hasPrefix:@"/var/"]) {
+        // group 容器：<...>/Shared/AppGroup/<UUID>/Documents 不扫，避免噪音
+    }
+
+    for (NSString *root in roots) {
+        NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+        NSInteger depth = 0;
+        while (queue.count && depth < 4) {
+            NSMutableArray *next = [NSMutableArray array];
+            for (NSString *dir in queue) {
+                for (NSString *name in Children(dir)) {
+                    NSString *path = [dir stringByAppendingPathComponent:name];
+                    BOOL isDir = NO;
+                    if (![fm fileExistsAtPath:path isDirectory:&isDir]) continue;
+                    if (isDir) {
+                        [next addObject:path];
+                    } else if ([name hasSuffix:@".db"] || [name hasSuffix:@".sqlite"] || [name hasSuffix:@".sqlite3"]) {
+                        [out addObject:path];
+                    }
                 }
             }
+            queue = next;
+            depth++;
         }
-        queue = next;
-        depth++;
     }
     return out;
 }
 
-static NSInteger ExecIfTable(sqlite3 *db, NSString *table, NSString *sql, NSString *label) {
+static BOOL HasTable(sqlite3 *db, NSString *table) {
     NSString *check = [NSString stringWithFormat:@"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='%@'", table];
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, check.UTF8String, -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (sqlite3_prepare_v2(db, check.UTF8String, -1, &stmt, NULL) != SQLITE_OK) return NO;
     BOOL exists = NO;
     if (sqlite3_step(stmt) == SQLITE_ROW) exists = sqlite3_column_int(stmt, 0) > 0;
     sqlite3_finalize(stmt);
-    if (!exists) return 0;
+    return exists;
+}
 
-    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) return 0;
+static NSInteger Exec(sqlite3 *db, NSString *sql, NSString *label) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) {
+        ILog(@"%@ 准备失败：%s", label, sqlite3_errmsg(db));
+        return 0;
+    }
     NSInteger changed = 0;
     if (sqlite3_step(stmt) == SQLITE_DONE) changed = sqlite3_changes(db);
     sqlite3_finalize(stmt);
@@ -152,47 +183,38 @@ static NSInteger ExecIfTable(sqlite3 *db, NSString *table, NSString *sql, NSStri
     return changed;
 }
 
-static NSInteger TableRows(sqlite3 *db, NSString *table) {
-    sqlite3_stmt *stmt = NULL;
-    NSString *sql = [NSString stringWithFormat:@"SELECT count(*) FROM %@", table];
-    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) return -1;
-    NSInteger n = -1;
-    if (sqlite3_step(stmt) == SQLITE_ROW) n = sqlite3_column_int64(stmt, 0);
-    sqlite3_finalize(stmt);
-    return n;
-}
-
-static NSInteger MarkDatabases(NSString *docs) {
+static NSInteger MarkDatabases(void) {
     NSInteger total = 0;
-    NSArray<NSString *> *dbs = FindDatabases(docs);
-    ILog(@"数据库文件 %ld 个%@", (long)dbs.count,
-         dbs.count ? [@": " stringByAppendingString:[[dbs valueForKeyPath:@"@unionOfObjects.lastPathComponent"] componentsJoinedByString:@", "]] : @"");
-    for (NSString *path in dbs) {
+    NSInteger touched = 0;
+
+    for (NSString *path in FindDatabases()) {
         sqlite3 *db = NULL;
         if (sqlite3_open_v2(path.UTF8String, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) continue;
-        ILog(@"  %@  paperQuest=%ld homeworkQuest=%ld paperFile=%ld",
-             path.lastPathComponent,
-             (long)TableRows(db, @"paperQuest"),
-             (long)TableRows(db, @"homeworkQuest"),
-             (long)TableRows(db, @"paperFile"));
-        total += ExecIfTable(db, @"paperQuest",
+
+        BOOL interesting = HasTable(db, @"paperQuest") || HasTable(db, @"homeworkQuest") || HasTable(db, @"paperFile");
+        if (!interesting) { sqlite3_close(db); continue; }
+        touched++;
+        ILog(@"试卷库：%@", [path stringByReplacingOccurrencesOfString:NSHomeDirectory() withString:@"~"]);
+
+        total += Exec(db,
             @"UPDATE paperQuest SET finishTime = CAST(strftime('%s','now') AS INTEGER), "
             @"score = COALESCE(maxScore,0), "
             @"result = CASE WHEN result IS NULL OR result = '' THEN 'injected' ELSE result END, "
             @"isSync = 0 WHERE finishTime IS NULL OR finishTime = 0", @"paperQuest");
-        total += ExecIfTable(db, @"homeworkQuest",
+        total += Exec(db,
             @"UPDATE homeworkQuest SET finishTime = CAST(strftime('%s','now') AS INTEGER), "
             @"score = COALESCE(maxScore,0), "
             @"result = CASE WHEN result IS NULL OR result = '' THEN 'injected' ELSE result END, "
             @"isSync = 0 WHERE finishTime IS NULL OR finishTime = 0", @"homeworkQuest");
-        total += ExecIfTable(db, @"paperFile",
+        total += Exec(db,
             @"UPDATE paperFile SET completion = 1, evalStatus = 1, "
             @"score = COALESCE(maxScore, score) WHERE completion IS NULL OR completion < 1", @"paperFile");
-        total += ExecIfTable(db, @"homework",
+        total += Exec(db,
             @"UPDATE homework SET completion = 1, evalStatus = 1, "
             @"score = COALESCE(maxScore, score) WHERE completion IS NULL OR completion < 1", @"homework");
         sqlite3_close(db);
     }
+    ILog(@"试卷库 %ld 个，合计更新 %ld 行", (long)touched, (long)total);
     return total;
 }
 
@@ -205,10 +227,7 @@ static BOOL IsProvisionPath(NSString *path) {
 
 static BOOL (*gOrigFileExists)(id, SEL, NSString *);
 static BOOL ETSFileExists(id self, SEL _cmd, NSString *path) {
-    if (IsProvisionPath(path)) {
-        ILog(@"拦截 fileExistsAtPath: %@", path.lastPathComponent);
-        return NO;
-    }
+    if (IsProvisionPath(path)) return NO;
     return gOrigFileExists(self, _cmd, path);
 }
 
@@ -223,10 +242,7 @@ static id ETSAttributes(id self, SEL _cmd, NSString *path, NSError **error) {
 
 static id (*gOrigDataWithContents)(id, SEL, NSString *);
 static id ETSDataWithContents(id self, SEL _cmd, NSString *path) {
-    if (IsProvisionPath(path)) {
-        ILog(@"拦截 dataWithContentsOfFile: %@", path.lastPathComponent);
-        return nil;
-    }
+    if (IsProvisionPath(path)) return nil;
     return gOrigDataWithContents(self, _cmd, path);
 }
 
@@ -274,59 +290,57 @@ static void InstallAntiDetection(void) {
 
     SwizzleInstance([UIViewController class], @selector(presentViewController:animated:completion:),
                     (IMP)ETSPresent, (IMP *)&gOrigPresent);
-
     ILog(@"已安装反检测 hook（provision / 异常弹窗）");
 }
 
 #pragma mark - H5 注入
 
 static NSString *AutoAnswerScript(void) {
-    NSString *answersJSON = @"[]";
-    if (gAnswers.count) {
-        NSData *data = [NSJSONSerialization dataWithJSONObject:gAnswers options:0 error:NULL];
-        if (data) answersJSON = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *mapJSON = @"{}";
+    if (gAnswerMap.count) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:gAnswerMap options:0 error:NULL];
+        if (data) mapJSON = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     }
 
     return [NSString stringWithFormat:@
         "(function(){"
-        "var A = %@;"
-        "var probe = document.querySelector('.question1, .choose1, .choose2, .question1_on');"
-        "if (!probe) { return JSON.stringify({skip:'not-ready', body: (document.body?document.body.className:'').slice(0,80)}); }"
-        "var r = {url: location.href, answers: A.length, clicked: 0, results: 0, qs: [], keys: [], err: null};"
-        "try {"
-        "  var vm = window.templateApp || {};"
-        "  r.keys = Object.keys(vm).filter(function(k){return typeof vm[k] !== 'function';}).slice(0, 30);"
-        "  var nodes = document.querySelectorAll('.question1, .choose1, .choose2');"
-        "  r.nodes = nodes.length;"
-        "  var seen = {};"
-        "  for (var i = 0; i < nodes.length; i++) {"
-        "    var n = nodes[i], host = n.closest('.question1') || n;"
-        "    var id = host.id || host.getAttribute('data-id') || ('#' + i);"
-        "    if (!seen[id]) { seen[id] = 1; r.qs.push({id: id, cls: n.className, txt: (host.innerText||'').replace(/\\s+/g,' ').slice(0, 60)}); }"
-        "  }"
-        "  var idx = 0;"
-        "  for (var id3 in seen) {"
-        "    var want = A[idx++]; if (!want) break;"
-        "    var host3 = document.getElementById(id3) || document.querySelector('[data-id=\"' + id3 + '\"]');"
-        "    if (!host3) continue;"
-        "    var opts = host3.querySelectorAll('.choose1, .choose2');"
-        "    var pos = want.toUpperCase().charCodeAt(0) - 65;"
-        "    if (pos < 0 || pos >= opts.length) continue;"
-        "    var el = opts[pos];"
-        "    try {"
-        "      if (el.className.indexOf('choose1') >= 0) { el.className += ' choose1_selected'; } else { el.className += ' choose2_selected'; }"
-        "      if (window.jQuery) { jQuery(el).trigger('click'); } else { el.click(); }"
-        "      r.clicked++;"
-        "    } catch(e3) { r.err = 'click:' + e3; }"
-        "  }"
-        "} catch(e) { r.err = String(e); }"
-        "return JSON.stringify(r);"
-        "})()", answersJSON];
+        "var MAP = %@;"
+        "var opts = document.querySelectorAll('.choose1, .choose2');"
+        "if (!opts.length) return JSON.stringify({skip:'not-ready'});"
+        "var byQ = {}, order = [];"
+        "for (var i = 0; i < opts.length; i++) {"
+        "  var el = opts[i];"
+        "  var m = /^(\\d+)_(\\d+)_(\\d+)$/.exec(el.id || '');"
+        "  if (!m) continue;"
+        "  var key = m[1] + '_' + m[2];"
+        "  if (!byQ[key]) { byQ[key] = []; order.push(key); }"
+        "  byQ[key].push(el);"
+        "}"
+        "var out = {stid: [], clicked: 0, already: 0, miss: 0};"
+        "for (var k = 0; k < order.length; k++) {"
+        "  var key = order[k], parts = key.split('_'), stid = parts[0], xt = parts[1];"
+        "  var ans = MAP[stid] && MAP[stid][xt];"
+        "  if (!ans) { out.miss++; continue; }"
+        "  if (out.stid.indexOf(stid) < 0) out.stid.push(stid);"
+        "  var group = byQ[key];"
+        "  group.sort(function(a,b){ return parseInt(a.id.split('_')[2],10) - parseInt(b.id.split('_')[2],10); });"
+        "  var pos = ans.toUpperCase().charCodeAt(0) - 65;"
+        "  var target = group[pos];"
+        "  if (!target) { out.miss++; continue; }"
+        "  if ((target.className || '').indexOf('_selected') >= 0) { out.already++; continue; }"
+        "  try {"
+        "    target.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));"
+        "    if ((target.className || '').indexOf('_selected') < 0 && window.jQuery) { jQuery(target).trigger('click'); }"
+        "    out.clicked++;"
+        "  } catch (e) { out.err = String(e); }"
+        "}"
+        "out.total = opts.length;"
+        "return JSON.stringify(out);"
+        "})()", mapJSON];
 }
 
 static BOOL IsSkipResult(id result) {
-    if (![result isKindOfClass:[NSString class]]) return NO;
-    return [(NSString *)result containsString:@"not-ready"];
+    return [result isKindOfClass:[NSString class]] && [(NSString *)result containsString:@"not-ready"];
 }
 
 static void InjectIntoWebView(id webView) {
@@ -335,11 +349,8 @@ static void InjectIntoWebView(id webView) {
 
     if ([webView respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
         [(WKWebView *)webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
-            if (error) {
-                ILog(@"JS 错误：%@", error.localizedDescription);
-            } else if (!IsSkipResult(result)) {
-                ILog(@"注入结果：%@", result);
-            }
+            if (error) ILog(@"JS 错误：%@", error.localizedDescription);
+            else if (!IsSkipResult(result)) ILog(@"注入结果：%@", result);
         }];
         return;
     }
@@ -349,38 +360,72 @@ static void InjectIntoWebView(id webView) {
     }
 }
 
-#pragma mark - 找 WebView：delegate 全量 hook + 视图树轮询
+#pragma mark - 找 PaperViewController
 
-static NSString *IMPKey(id self, SEL _cmd) {
-    return [NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+static id FindInStack(UIViewController *vc) {
+    if (!vc) return nil;
+    if ([vc respondsToSelector:@selector(paperContentViewDidPressedCommitButton)]) return vc;
+    for (UIViewController *child in vc.childViewControllers) {
+        id found = FindInStack(child);
+        if (found) return found;
+    }
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        for (UIViewController *child in ((UINavigationController *)vc).viewControllers) {
+            id found = FindInStack(child);
+            if (found) return found;
+        }
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        id found = FindInStack(((UITabBarController *)vc).selectedViewController);
+        if (found) return found;
+    }
+    return FindInStack(vc.presentedViewController);
 }
 
-/// 尝试推进试卷流程：提交当前题 → 下一题（最后一题后 App 自己会进结果页）
-static void TriggerPaperFlow(id vc) {
-    if (!vc) return;
+static id ResolvePaperController(id from) {
+    UIViewController *vc = [from isKindOfClass:[UIViewController class]] ? (UIViewController *)from : nil;
+    while (vc) {
+        if ([vc respondsToSelector:@selector(paperContentViewDidPressedCommitButton)]) return vc;
+        vc = vc.parentViewController;
+    }
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        id found = FindInStack(w.rootViewController);
+        if (found) return found;
+    }
+    return nil;
+}
 
-    MarkDatabases(DocsDir());
+static void TriggerPaperFlow(id delegate) {
+    MarkDatabases();
+
+    id paper = ResolvePaperController(delegate);
+    if (!paper) {
+        ILog(@"没找到 PaperViewController（提交方法无处可调）");
+        return;
+    }
+    ILog(@"找到 PaperViewController：%@", NSStringFromClass([paper class]));
 
     SEL commit = NSSelectorFromString(@"paperContentViewDidPressedCommitButton");
-    if ([vc respondsToSelector:commit]) {
-        ILog(@"→ 触发提交（commit）");
-        ((void (*)(id, SEL))objc_msgSend)(vc, commit);
-    } else {
-        ILog(@"（该 VC 没有 paperContentViewDidPressedCommitButton）");
+    if ([paper respondsToSelector:commit]) {
+        ILog(@"→ 触发提交");
+        ((void (*)(id, SEL))objc_msgSend)(paper, commit);
     }
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        SEL next = NSSelectorFromString(@"paperContentViewDidPressedNextButton");
-        if ([vc respondsToSelector:next]) {
-            ILog(@"→ 触发下一题（next）");
-            ((void (*)(id, SEL))objc_msgSend)(vc, next);
-        }
-        SEL nextHtml = NSSelectorFromString(@"paperContentViewDidPressedNextHtmlButton");
-        if ([vc respondsToSelector:nextHtml]) {
-            ILog(@"→ 触发下一题（nextHtml）");
-            ((void (*)(id, SEL))objc_msgSend)(vc, nextHtml);
+        for (NSString *name in @[@"paperContentViewDidPressedNextButton", @"paperContentViewDidPressedNextHtmlButton"]) {
+            SEL sel = NSSelectorFromString(name);
+            if ([paper respondsToSelector:sel]) {
+                ILog(@"→ 触发 %@", name);
+                ((void (*)(id, SEL))objc_msgSend)(paper, sel);
+            }
         }
     });
+}
+
+#pragma mark - delegate hook
+
+static NSString *IMPKey(id self, SEL _cmd) {
+    return [NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
 }
 
 static void InjectFromDelegate(id self, id webView) {
@@ -397,14 +442,12 @@ static void InjectFromDelegate(id self, id webView) {
     });
 }
 
-/// WKWebView delegate: -webView:didFinishNavigation:
 static void ETSDidFinishNav(id self, SEL _cmd, id webView, id navigation) {
     NSValue *v = gOrigIMPs[IMPKey(self, _cmd)];
     if (v) ((void (*)(id, SEL, id, id))[v pointerValue])(self, _cmd, webView, navigation);
     InjectFromDelegate(self, webView);
 }
 
-/// UIWebView delegate: -webViewDidFinishLoad:
 static void ETSDidFinishLoad(id self, SEL _cmd, id webView) {
     NSValue *v = gOrigIMPs[IMPKey(self, _cmd)];
     if (v) ((void (*)(id, SEL, id))[v pointerValue])(self, _cmd, webView);
@@ -449,19 +492,17 @@ static void InstallDelegateHooks(void) {
     ILog(@"delegate hook：%ld 个类的方法", (long)hooked);
 }
 
+#pragma mark - 视图树轮询
+
 static void ScanViewTree(void) {
     @autoreleasepool {
-        UIApplication *app = [UIApplication sharedApplication];
-        NSArray<UIWindow *> *windows = app.windows;
         NSMutableArray<UIView *> *stack = [NSMutableArray array];
-        for (UIWindow *w in windows) [stack addObject:w];
+        for (UIWindow *w in [UIApplication sharedApplication].windows) [stack addObject:w];
 
-        NSInteger found = 0;
         while (stack.count) {
             UIView *v = stack.lastObject;
             [stack removeLastObject];
             if ([v isKindOfClass:[WKWebView class]] || [v isKindOfClass:[UIWebView class]]) {
-                found++;
                 NSString *url = nil;
                 if ([v isKindOfClass:[WKWebView class]]) url = [(WKWebView *)v URL].absoluteString;
                 else url = [(UIWebView *)v request].URL.absoluteString;
@@ -470,13 +511,12 @@ static void ScanViewTree(void) {
                     ILog(@"发现 WebView：%@", url);
                     InjectIntoWebView(v);
                     [gVisitedURLs addObject:url];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        TriggerPaperFlow(v);
+                    });
                 }
             }
             [stack addObjectsFromArray:v.subviews];
-        }
-        if (found && found > 0) {
-            static NSInteger lastLogged = -1;
-            if (found != lastLogged) { ILog(@"视图树里 WebView 数量：%ld", (long)found); lastLogged = found; }
         }
     }
 }
@@ -495,18 +535,15 @@ static void StartViewPolling(void) {
 
 static void RunOnce(NSString *reason) {
     @autoreleasepool {
-        NSString *docs = DocsDir();
         ILog(@"==== 自动注入（%@）====", reason);
-        ILog(@"Documents = %@", docs);
-        ScanPapers(docs);
-        NSInteger changed = MarkDatabases(docs);
-        ILog(@"本地库更新 %ld 行", (long)changed);
+        ScanPapers(DocsDir());
+        MarkDatabases();
     }
 }
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v5 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v6 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
@@ -522,7 +559,7 @@ static void ETSInjectInit(void) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         static int times = 0;
-        if (times++ < 3) {
+        if (times++ < 2) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 RunOnce(@"回到前台");
             });
