@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v9
+//  Tweak.m  —— ETSInject v10
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -323,15 +323,21 @@ static void DumpRealm(void) {
     ILog(@"Realm 类 %lu 个", (unsigned long)all.count);
     for (id os in all) {
         NSString *name = nil;
-        NSUInteger n = 0;
+        NSMutableArray *props = [NSMutableArray array];
+        NSString *count = @"?";
         @try {
             name = ((id (*)(id, SEL))objc_msgSend)(os, @selector(className));
+            id properties = ((id (*)(id, SEL))objc_msgSend)(os, @selector(properties));
+            for (id p in properties) {
+                NSString *pn = ((id (*)(id, SEL))objc_msgSend)(p, @selector(name));
+                if (pn.length) [props addObject:pn];
+            }
             id results = ((id (*)(id, SEL, id))objc_msgSend)(realm, @selector(objectsWithClassName:), name);
-            n = ((NSUInteger (*)(id, SEL))objc_msgSend)(results, @selector(count));
+            count = [NSString stringWithFormat:@"%lu", (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(results, @selector(count))];
         } @catch (NSException *e) {
-            continue;
+            count = [@"err:" stringByAppendingString:e.reason ?: @"?"];
         }
-        if (n > 0) ILog(@"  realm.%@：%lu 条", name, (unsigned long)n);
+        ILog(@"  realm.%@ [%@] 字段：%@", name ?: @"?", count, [props componentsJoinedByString:@","]);
     }
 }
 
@@ -381,6 +387,15 @@ static void DumpStorage(void) {
         }
     }
     ILog(@"  realm 文件：%@", realms.count ? [realms componentsJoinedByString:@", "] : @"无");
+
+    // 试卷相关目录再看一层
+    for (NSString *rel in @[@"Documents/93382140dd3d913e82783f94ea0f2b17", @"Documents/LoadControl",
+                            @"Documents/correctTask", @"Documents/GtkDB", @"Documents/ETSEvaluateUpload"]) {
+        NSString *dir = [home stringByAppendingPathComponent:rel];
+        NSArray *items = Children(dir);
+        if (!items.count) continue;
+        ILog(@"  %@：%@", rel, [[items subarrayWithRange:NSMakeRange(0, MIN(items.count, 15))] componentsJoinedByString:@", "]);
+    }
 }
 
 #pragma mark - 反检测
@@ -710,7 +725,7 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v9 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v10 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
