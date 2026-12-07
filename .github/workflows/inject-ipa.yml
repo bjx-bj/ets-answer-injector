@@ -1,0 +1,73 @@
+name: inject-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'base ipa url'
+        required: false
+        default: 'https://github.com/bjx-bj/ets-answer-injector/releases/download/base-ipa/EtsStudent-8.0.5-base.ipa'
+      dylib_url:
+        description: 'dylib url'
+        required: false
+        default: 'https://github.com/bjx-bj/ets-answer-injector/releases/download/dylib-2/ETSInject.dylib'
+
+jobs:
+  inject:
+    runs-on: macos-15
+    steps:
+      - name: Fetch base ipa + dylib
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o base.ipa "${{ inputs.base_url }}"
+          curl -fL --retry 3 -o ETSInject.dylib "${{ inputs.dylib_url }}"
+          ls -lh base.ipa ETSInject.dylib
+          file ETSInject.dylib
+
+      - name: Install tools
+        run: brew install optool ldid
+
+      - name: Unpack
+        run: |
+          mkdir -p work
+          unzip -q base.ipa -d work
+          APP=work/Payload/EtsStudent.app
+          test -d "$APP"
+          ls "$APP" | head -20
+
+      - name: Inject dylib
+        run: |
+          set -euo pipefail
+          APP=work/Payload/EtsStudent.app
+          EXEC="$APP/EtsStudent"
+          cp "$EXEC" "$EXEC.orig"
+          optool install -c load -p "@executable_path/Frameworks/ETSInject.dylib" -t "$EXEC"
+          otool -L "$EXEC" | grep -i ETSInject
+          mkdir -p "$APP/Frameworks"
+          cp ETSInject.dylib "$APP/Frameworks/ETSInject.dylib"
+
+      - name: Sign
+        run: |
+          set -euo pipefail
+          APP=work/Payload/EtsStudent.app
+          ldid -S "$APP/Frameworks/ETSInject.dylib" || codesign -f -s - "$APP/Frameworks/ETSInject.dylib"
+          # 保留原 entitlements 的 ad-hoc 重签；Sideloadly/AltStore 安装时会再签一次
+          codesign -f -s - --deep "$APP" || ldid -S "$APP"
+          codesign -dv "$APP" 2>&1 | head -5 || true
+
+      - name: Repackage
+        run: |
+          set -euo pipefail
+          cd work
+          rm -rf Payload/EtsStudent.app/EtsStudent.orig
+          zip -qry ../EtsStudent-injected.ipa Payload
+          cd ..
+          ls -lh EtsStudent-injected.ipa
+          shasum -a 256 EtsStudent-injected.ipa
+          unzip -l EtsStudent-injected.ipa | grep -iE "Frameworks/ETSInject|EtsStudent$" | head -5
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EtsStudent-injected-ipa
+          path: EtsStudent-injected.ipa
+          if-no-files-found: error
