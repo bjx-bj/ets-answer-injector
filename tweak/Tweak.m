@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v8
+//  Tweak.m  —— ETSInject v9
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -237,7 +237,7 @@ static NSInteger MarkDatabases(void) {
     return total;
 }
 
-/// 用 App 自带的 Realm 框架打开 IFLProductDB.realm，列出所有类与行数
+/// 用 App 自带的 Realm 框架打开 realm，列出所有类与行数
 static void DumpRealm(void) {
     static BOOL done = NO;
     if (done) return;
@@ -250,25 +250,65 @@ static void DumpRealm(void) {
         return;
     }
 
-    id cfg = ((id (*)(id, SEL))objc_msgSend)((id)cfgCls, @selector(defaultConfiguration));
-    NSURL *url = [NSURL fileURLWithPath:[DocsDir() stringByAppendingPathComponent:@"IFLProductDB.realm"]];
-    @try {
-        ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setFileURL:), url);
-    } @catch (NSException *e) {
-        ILog(@"setFileURL 失败：%@", e.reason);
+    // RLMRealm 有哪些类方法？先打出来，避免再猜错
+    NSMutableArray *classMethods = [NSMutableArray array];
+    unsigned int mc = 0;
+    Method *list = class_copyMethodList(object_getClass((id)realmCls), &mc);
+    for (unsigned i = 0; i < mc; i++) {
+        NSString *name = NSStringFromSelector(method_getName(list[i]));
+        if ([name hasPrefix:@"realm"] || [name hasPrefix:@"default"] || [name containsString:@"Configuration"]) {
+            [classMethods addObject:name];
+        }
     }
+    free(list);
+    ILog(@"RLMRealm 类方法：%@", [classMethods componentsJoinedByString:@", "]);
+
+    id cfg = ((id (*)(id, SEL))objc_msgSend)((id)cfgCls, @selector(defaultConfiguration));
+    NSURL *defaultURL = nil;
+    @try {
+        defaultURL = ((id (*)(id, SEL))objc_msgSend)(cfg, @selector(fileURL));
+        ILog(@"默认 realm：%@", defaultURL.path);
+    } @catch (__unused NSException *e) {}
+
+    NSURL *productURL = [NSURL fileURLWithPath:[DocsDir() stringByAppendingPathComponent:@"IFLProductDB.realm"]];
 
     id realm = nil;
-    @try {
-        realm = ((id (*)(id, SEL, id))objc_msgSend)((id)realmCls, @selector(realmWithConfiguration:), cfg);
-    } @catch (NSException *e) {
-        ILog(@"打开 realm 失败：%@", e.reason);
-        return;
+    NSError *error = nil;
+
+    // 1) +realmWithConfiguration:error:
+    SEL sel1 = @selector(realmWithConfiguration:error:);
+    if ([(id)realmCls respondsToSelector:sel1]) {
+        @try {
+            realm = ((id (*)(id, SEL, id, NSError **))objc_msgSend)((id)realmCls, sel1, cfg, &error);
+        } @catch (NSException *e) {
+            ILog(@"realmWithConfiguration:error: 抛异常：%@", e.reason);
+        }
     }
+    // 2) +defaultRealm
     if (!realm) {
-        ILog(@"realm 打不开：%@", url.lastPathComponent);
+        SEL sel2 = @selector(defaultRealm);
+        if ([(id)realmCls respondsToSelector:sel2]) {
+            @try { realm = ((id (*)(id, SEL))objc_msgSend)((id)realmCls, sel2); }
+            @catch (NSException *e) { ILog(@"defaultRealm 抛异常：%@", e.reason); }
+        }
+    }
+    // 3) 指定 IFLProductDB.realm 再试一次
+    if (!realm) {
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setFileURL:), productURL);
+            if ([(id)realmCls respondsToSelector:sel1]) {
+                realm = ((id (*)(id, SEL, id, NSError **))objc_msgSend)((id)realmCls, sel1, cfg, &error);
+            }
+        } @catch (NSException *e) {
+            ILog(@"按 IFLProductDB 打开失败：%@", e.reason);
+        }
+    }
+
+    if (!realm) {
+        ILog(@"realm 打不开（error=%@）", error.localizedDescription ?: @"无");
         return;
     }
+    ILog(@"realm 已打开：%@", [[realm valueForKey:@"configuration"] valueForKey:@"fileURL"] ?: @"?");
 
     id schema = nil;
     NSArray *all = nil;
@@ -670,7 +710,7 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v8 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v9 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
