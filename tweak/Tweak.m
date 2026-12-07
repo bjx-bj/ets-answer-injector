@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v4
+//  Tweak.m  —— ETSInject v5
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v1: 启动扫 papers、把 paperQuest/homeworkQuest 标完成
@@ -355,6 +355,34 @@ static NSString *IMPKey(id self, SEL _cmd) {
     return [NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
 }
 
+/// 尝试推进试卷流程：提交当前题 → 下一题（最后一题后 App 自己会进结果页）
+static void TriggerPaperFlow(id vc) {
+    if (!vc) return;
+
+    MarkDatabases(DocsDir());
+
+    SEL commit = NSSelectorFromString(@"paperContentViewDidPressedCommitButton");
+    if ([vc respondsToSelector:commit]) {
+        ILog(@"→ 触发提交（commit）");
+        ((void (*)(id, SEL))objc_msgSend)(vc, commit);
+    } else {
+        ILog(@"（该 VC 没有 paperContentViewDidPressedCommitButton）");
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SEL next = NSSelectorFromString(@"paperContentViewDidPressedNextButton");
+        if ([vc respondsToSelector:next]) {
+            ILog(@"→ 触发下一题（next）");
+            ((void (*)(id, SEL))objc_msgSend)(vc, next);
+        }
+        SEL nextHtml = NSSelectorFromString(@"paperContentViewDidPressedNextHtmlButton");
+        if ([vc respondsToSelector:nextHtml]) {
+            ILog(@"→ 触发下一题（nextHtml）");
+            ((void (*)(id, SEL))objc_msgSend)(vc, nextHtml);
+        }
+    });
+}
+
 static void InjectFromDelegate(id self, id webView) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         id wv = webView;
@@ -362,6 +390,10 @@ static void InjectFromDelegate(id self, id webView) {
             @try { wv = [self valueForKey:@"webView"]; } @catch (__unused NSException *e) {}
         }
         InjectIntoWebView(wv);
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            TriggerPaperFlow(self);
+        });
     });
 }
 
@@ -474,7 +506,7 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v4 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v5 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
