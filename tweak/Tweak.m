@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v7
+//  Tweak.m  —— ETSInject v8
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -235,6 +235,64 @@ static NSInteger MarkDatabases(void) {
     }
     ILog(@"试卷库 %ld 个，合计更新 %ld 行", (long)touched, (long)total);
     return total;
+}
+
+/// 用 App 自带的 Realm 框架打开 IFLProductDB.realm，列出所有类与行数
+static void DumpRealm(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+
+    Class realmCls = NSClassFromString(@"RLMRealm");
+    Class cfgCls = NSClassFromString(@"RLMRealmConfiguration");
+    if (!realmCls || !cfgCls) {
+        ILog(@"Realm 框架不可用（RLMRealm=%@ cfg=%@）", realmCls, cfgCls);
+        return;
+    }
+
+    id cfg = ((id (*)(id, SEL))objc_msgSend)((id)cfgCls, @selector(defaultConfiguration));
+    NSURL *url = [NSURL fileURLWithPath:[DocsDir() stringByAppendingPathComponent:@"IFLProductDB.realm"]];
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setFileURL:), url);
+    } @catch (NSException *e) {
+        ILog(@"setFileURL 失败：%@", e.reason);
+    }
+
+    id realm = nil;
+    @try {
+        realm = ((id (*)(id, SEL, id))objc_msgSend)((id)realmCls, @selector(realmWithConfiguration:), cfg);
+    } @catch (NSException *e) {
+        ILog(@"打开 realm 失败：%@", e.reason);
+        return;
+    }
+    if (!realm) {
+        ILog(@"realm 打不开：%@", url.lastPathComponent);
+        return;
+    }
+
+    id schema = nil;
+    NSArray *all = nil;
+    @try {
+        schema = ((id (*)(id, SEL))objc_msgSend)(realm, @selector(schema));
+        all = ((id (*)(id, SEL))objc_msgSend)(schema, @selector(objectSchema));
+    } @catch (NSException *e) {
+        ILog(@"读 schema 失败：%@", e.reason);
+        return;
+    }
+
+    ILog(@"Realm 类 %lu 个", (unsigned long)all.count);
+    for (id os in all) {
+        NSString *name = nil;
+        NSUInteger n = 0;
+        @try {
+            name = ((id (*)(id, SEL))objc_msgSend)(os, @selector(className));
+            id results = ((id (*)(id, SEL, id))objc_msgSend)(realm, @selector(objectsWithClassName:), name);
+            n = ((NSUInteger (*)(id, SEL))objc_msgSend)(results, @selector(count));
+        } @catch (NSException *e) {
+            continue;
+        }
+        if (n > 0) ILog(@"  realm.%@：%lu 条", name, (unsigned long)n);
+    }
 }
 
 /// 打一次存储目录结构，定位真正的库到底在哪
@@ -604,6 +662,7 @@ static void RunOnce(NSString *reason) {
     @autoreleasepool {
         ILog(@"==== 自动注入（%@）====", reason);
         DumpStorage();
+        DumpRealm();
         ScanPapers(DocsDir());
         MarkDatabases();
     }
@@ -611,7 +670,7 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v7 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v8 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
