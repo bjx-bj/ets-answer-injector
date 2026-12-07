@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v6
+//  Tweak.m  —— ETSInject v7
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -192,7 +192,26 @@ static NSInteger MarkDatabases(void) {
         if (sqlite3_open_v2(path.UTF8String, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) continue;
 
         BOOL interesting = HasTable(db, @"paperQuest") || HasTable(db, @"homeworkQuest") || HasTable(db, @"paperFile");
-        if (!interesting) { sqlite3_close(db); continue; }
+        if (!interesting) {
+            // 第一轮想知道到底有哪些表，打一次就够
+            static NSMutableSet *dumped;
+            if (!dumped) dumped = [NSMutableSet set];
+            NSString *name = path.lastPathComponent;
+            if (![dumped containsObject:name]) {
+                [dumped addObject:name];
+                NSMutableArray *tables = [NSMutableArray array];
+                sqlite3_stmt *stmt = NULL;
+                if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' LIMIT 8", -1, &stmt, NULL) == SQLITE_OK) {
+                    while (sqlite3_step(stmt) == SQLITE_ROW) {
+                        if (sqlite3_column_text(stmt, 0)) [tables addObject:[NSString stringWithUTF8String:(const char *)sqlite3_column_text(stmt, 0)]];
+                    }
+                    sqlite3_finalize(stmt);
+                }
+                ILog(@"  表(%@)：%@", name, [tables componentsJoinedByString:@","]);
+            }
+            sqlite3_close(db);
+            continue;
+        }
         touched++;
         ILog(@"试卷库：%@", [path stringByReplacingOccurrencesOfString:NSHomeDirectory() withString:@"~"]);
 
@@ -216,6 +235,54 @@ static NSInteger MarkDatabases(void) {
     }
     ILog(@"试卷库 %ld 个，合计更新 %ld 行", (long)touched, (long)total);
     return total;
+}
+
+/// 打一次存储目录结构，定位真正的库到底在哪
+static void DumpStorage(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+
+    NSString *home = NSHomeDirectory();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    ILog(@"存储树：%@", home);
+
+    NSArray *roots = @[@"Documents", @"Library", @"Library/Application Support", @"Library/Caches", @"Library/Preferences", @"tmp"];
+    for (NSString *rel in roots) {
+        NSString *dir = [home stringByAppendingPathComponent:rel];
+        NSArray *items = Children(dir);
+        if (!items.count) continue;
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSString *name in items) {
+            BOOL isDir = NO;
+            [fm fileExistsAtPath:[dir stringByAppendingPathComponent:name] isDirectory:&isDir];
+            [names addObject:isDir ? [name stringByAppendingString:@"/"] : name];
+        }
+        ILog(@"  %@：%@", rel, [names componentsJoinedByString:@", "]);
+    }
+
+    // .realm 也要看一眼
+    NSMutableArray *realms = [NSMutableArray array];
+    for (NSString *rel in @[@"Documents", @"Library"]) {
+        NSString *dir = [home stringByAppendingPathComponent:rel];
+        NSMutableArray *queue = [NSMutableArray arrayWithObject:dir];
+        NSInteger depth = 0;
+        while (queue.count && depth < 3) {
+            NSMutableArray *next = [NSMutableArray array];
+            for (NSString *d in queue) {
+                for (NSString *name in Children(d)) {
+                    NSString *p = [d stringByAppendingPathComponent:name];
+                    BOOL isDir = NO;
+                    if (![fm fileExistsAtPath:p isDirectory:&isDir]) continue;
+                    if (isDir) [next addObject:p];
+                    else if ([name hasSuffix:@".realm"]) [realms addObject:name];
+                }
+            }
+            queue = next;
+            depth++;
+        }
+    }
+    ILog(@"  realm 文件：%@", realms.count ? [realms componentsJoinedByString:@", "] : @"无");
 }
 
 #pragma mark - 反检测
@@ -411,7 +478,7 @@ static void TriggerPaperFlow(id delegate) {
         ((void (*)(id, SEL))objc_msgSend)(paper, commit);
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         for (NSString *name in @[@"paperContentViewDidPressedNextButton", @"paperContentViewDidPressedNextHtmlButton"]) {
             SEL sel = NSSelectorFromString(name);
             if ([paper respondsToSelector:sel]) {
@@ -436,7 +503,7 @@ static void InjectFromDelegate(id self, id webView) {
         }
         InjectIntoWebView(wv);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             TriggerPaperFlow(self);
         });
     });
@@ -536,6 +603,7 @@ static void StartViewPolling(void) {
 static void RunOnce(NSString *reason) {
     @autoreleasepool {
         ILog(@"==== 自动注入（%@）====", reason);
+        DumpStorage();
         ScanPapers(DocsDir());
         MarkDatabases();
     }
@@ -543,7 +611,7 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v6 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v7 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
