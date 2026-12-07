@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v13
+//  Tweak.m  —— ETSInject v14
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <sqlite3.h>
@@ -526,7 +527,13 @@ static NSString *AutoAnswerScript(void) {
         "(function(){"
         "var MAP = %@;"
         "var opts = document.querySelectorAll('.choose1, .choose2');"
-        "if (!opts.length) return JSON.stringify({skip:'not-ready'});"
+        "if (!opts.length) {"
+        "  var sid = '';"
+        "  var mm = (location.search + location.hash).match(/(\\d{6})/);"
+        "  if (mm) sid = mm[1];"
+        "  if (!sid && document.body) sid = document.body.getAttribute('data-stid') || '';"
+        "  return JSON.stringify({skip:'not-ready', sid: sid});"
+        "}"
         "var byQ = {}, order = [];"
         "for (var i = 0; i < opts.length; i++) {"
         "  var el = opts[i];"
@@ -569,13 +576,31 @@ static int gLastClicked = 0;
 static void ParseClicked(id result) {
     if (![result isKindOfClass:[NSString class]]) return;
     NSString *text = (NSString *)result;
-    NSRange r = [text rangeOfString:@"\"clicked\":"];
-    if (r.location == NSNotFound) return;
-    NSString *rest = [text substringFromIndex:NSMaxRange(r)];
+
+    // stid：优先取 "stid":["377930"] 里第一个
+    NSRange r = [text rangeOfString:@"\"stid\":[\""];
+    if (r.location != NSNotFound) {
+        NSUInteger start = NSMaxRange(r);
+        NSUInteger end = start;
+        while (end < text.length && [text characterAtIndex:end] != '"') end++;
+        if (end > start) gCurrentStid = [text substringWithRange:NSMakeRange(start, end - start)];
+    }
+    // 备用："sid":"377933"（口语题页面没有选项时由 JS 从 URL 里猜）
+    NSRange s = [text rangeOfString:@"\"sid\":\""];
+    if (s.location != NSNotFound) {
+        NSUInteger start = NSMaxRange(s);
+        NSUInteger end = start;
+        while (end < text.length && [text characterAtIndex:end] != '"') end++;
+        if (end > start) gCurrentStid = [text substringWithRange:NSMakeRange(start, end - start)];
+    }
+
+    NSRange c = [text rangeOfString:@"\"clicked\":"];
+    if (c.location == NSNotFound) return;
+    NSString *rest = [text substringFromIndex:NSMaxRange(c)];
     int value = 0;
     for (NSUInteger i = 0; i < rest.length; i++) {
-        unichar c = [rest characterAtIndex:i];
-        if (c >= '0' && c <= '9') value = value * 10 + (c - '0');
+        unichar ch = [rest characterAtIndex:i];
+        if (ch >= '0' && ch <= '9') value = value * 10 + (ch - '0');
         else break;
     }
     gLastClicked = value;
@@ -827,6 +852,198 @@ static void InstallResultHooks(void) {
     ILog(@"已 hook 结果页 reloadScore:totalScore:scaleScore:");
 }
 
+#pragma mark - TTS：给口语题造录音
+
+static NSMutableDictionary<NSString *, NSString *> *gSpeakText;   // stid -> 要念的文本
+static NSMutableDictionary<NSString *, NSString *> *gTTSFiles;    // stid -> wav 路径
+static NSString *gCurrentStid;                                     // 最近一页的 stid
+
+static NSString *TTSDir(void) {
+    NSString *dir = [DocsDir() stringByAppendingPathComponent:@"tts"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSData *WAVFromPCM(NSData *pcm, double sampleRate, int channels) {
+    NSMutableData *out = [NSMutableData data];
+    uint32_t dataSize = (uint32_t)pcm.length;
+    uint32_t byteRate = (uint32_t)(sampleRate * channels * 2);
+    uint16_t blockAlign = (uint16_t)(channels * 2);
+
+    [out appendBytes:"RIFF" length:4];
+    uint32_t chunk = 36 + dataSize; [out appendBytes:&chunk length:4];
+    [out appendBytes:"WAVEfmt " length:8];
+    uint32_t fmtSize = 16; [out appendBytes:&fmtSize length:4];
+    uint16_t audioFormat = 1; [out appendBytes:&audioFormat length:2];
+    uint16_t ch = (uint16_t)channels; [out appendBytes:&ch length:2];
+    uint32_t sr = (uint32_t)sampleRate; [out appendBytes:&sr length:4];
+    [out appendBytes:&byteRate length:4];
+    [out appendBytes:&blockAlign length:2];
+    uint16_t bits = 16; [out appendBytes:&bits length:2];
+    [out appendBytes:"data" length:4];
+    [out appendBytes:&dataSize length:4];
+    [out appendData:pcm];
+    return out;
+}
+
+/// 用系统 TTS 合成一句话到 wav（16bit PCM）
+static BOOL SynthesizeToFile(NSString *text, NSString *path) {
+    if (text.length == 0) return NO;
+
+    AVSpeechSynthesizer *synth = [[AVSpeechSynthesizer alloc] init];
+    AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
+    utterance.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+    utterance.rate = AVSpeechUtteranceDefaultSpeechRate;
+
+    __block NSMutableData *pcm = [NSMutableData data];
+    __block double sampleRate = 0;
+    __block int channels = 1;
+    __block BOOL ok = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    [synth writeUtterance:utterance toBufferCallback:^(AVAudioPCMBuffer *buffer) {
+        if (!buffer) { ok = pcm.length > 0; dispatch_semaphore_signal(sem); return; }
+        sampleRate = buffer.format.sampleRate;
+        channels = (int)buffer.format.channelCount;
+        if (buffer.int16ChannelData) {
+            [pcm appendBytes:buffer.int16ChannelData[0] length:buffer.frameLength * 2];
+        } else if (buffer.floatChannelData) {
+            float *src = buffer.floatChannelData[0];
+            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+                int16_t s = (int16_t)(MAX(-1.0f, MIN(1.0f, src[i])) * 32767);
+                [pcm appendBytes:&s length:2];
+            }
+        }
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+    if (!ok) return NO;
+
+    NSData *wav = WAVFromPCM(pcm, sampleRate > 0 ? sampleRate : 22050, channels > 0 ? channels : 1);
+    return [wav writeToFile:path atomically:YES];
+}
+
+/// 把 papers 里的口语题答案文本收集起来（role 取 std[0]，picture 取 std[0]，read 取原文）
+static void CollectSpeakText(NSString *docs) {
+    if (!gSpeakText) gSpeakText = [NSMutableDictionary dictionary];
+    [gSpeakText removeAllObjects];
+
+    NSString *papers = [docs stringByAppendingPathComponent:@"common/papers"];
+    for (NSString *folder in Children(papers)) {
+        if ([folder isEqualToString:@"common"]) continue;
+        NSString *path = [[papers stringByAppendingPathComponent:folder] stringByAppendingPathComponent:@"content.json"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
+
+        NSDictionary *content = LoadJSON(path);
+        if (![content isKindOfClass:[NSDictionary class]]) continue;
+        NSString *kind = content[@"structure_type"];
+        NSDictionary *info = content[@"info"];
+        if (![info isKindOfClass:[NSDictionary class]]) continue;
+        NSString *stid = [info[@"stid"] description];
+        if (!stid.length) continue;
+
+        NSString *text = nil;
+        if ([kind isEqualToString:@"collector.role"]) {
+            NSArray *questions = info[@"question"];
+            if ([questions isKindOfClass:[NSArray class]] && questions.count) {
+                NSArray *std = questions.firstObject[@"std"];
+                if ([std isKindOfClass:[NSArray class]] && std.count) text = std.firstObject[@"value"];
+            }
+        } else if ([kind isEqualToString:@"collector.picture"]) {
+            NSArray *std = info[@"std"];
+            if ([std isKindOfClass:[NSArray class]] && std.count) text = std.firstObject[@"value"];
+        } else if ([kind isEqualToString:@"collector.read"]) {
+            text = info[@"value"];
+        }
+        if ([text isKindOfClass:[NSString class]] && text.length) {
+            NSString *plain = [text stringByReplacingOccurrencesOfString:@"<[^>]+>" withString:@" " options:NSRegularExpressionSearch range:NSMakeRange(0, text.length)];
+            gSpeakText[stid] = plain;
+        }
+    }
+    ILog(@"口语题答案文本 %lu 条", (unsigned long)gSpeakText.count);
+}
+
+static void GenerateTTSAsync(void) {
+    if (!gSpeakText.count) return;
+    if (!gTTSFiles) gTTSFiles = [NSMutableDictionary dictionary];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (NSString *stid in gSpeakText) {
+            NSString *path = [TTSDir() stringByAppendingPathComponent:[stid stringByAppendingString:@".wav"]];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                gTTSFiles[stid] = path;
+                continue;
+            }
+            BOOL ok = SynthesizeToFile(gSpeakText[stid], path);
+            if (ok) {
+                gTTSFiles[stid] = path;
+                ILog(@"TTS %@ 生成成功", stid);
+            } else {
+                ILog(@"TTS %@ 失败", stid);
+            }
+        }
+        ILog(@"TTS 就绪 %lu 条", (unsigned long)gTTSFiles.count);
+    });
+}
+
+/// 录音目录：<Documents>/<32hex>/record
+static NSString *RecordDir(void) {
+    for (NSString *name in Children(DocsDir())) {
+        if (name.length != 32) continue;
+        NSString *dir = [[DocsDir() stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"record"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:dir]) return dir;
+    }
+    return nil;
+}
+
+/// 监听新录音：一旦出现就用当前 stid 的 TTS 覆盖（原文件留 .orig）
+static void WatchRecordings(void) {
+    static NSMutableSet<NSString *> *seen;
+    if (!seen) seen = [NSMutableSet set];
+
+    NSString *dir = RecordDir();
+    if (!dir) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in Children(dir)) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
+        NSDate *mtime = attr[NSFileModificationDate];
+        if (!mtime) continue;
+        // 只处理最近 30 秒内写过的文件
+        if ([[NSDate date] timeIntervalSinceDate:mtime] > 30) continue;
+
+        NSString *key = [NSString stringWithFormat:@"%@-%.0f", name, mtime.timeIntervalSince1970];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+
+        ILog(@"发现新录音：%@", name);
+        NSString *stid = gCurrentStid;
+        NSString *tts = stid ? gTTSFiles[stid] : nil;
+        if (!tts) {
+            ILog(@"  没有对应 TTS（stid=%@），跳过替换", stid ?: @"?");
+            continue;
+        }
+        NSString *backup = [path stringByAppendingString:@".orig"];
+        if (![fm fileExistsAtPath:backup]) [fm copyItemAtPath:path toPath:backup error:nil];
+        NSError *err = nil;
+        if ([fm copyItemAtPath:tts toPath:path error:&err]) {
+            ILog(@"  已用 TTS 覆盖录音（stid=%@）", stid);
+        } else {
+            ILog(@"  覆盖失败：%@", err.localizedDescription);
+        }
+    }
+}
+
+static void StartRecordWatch(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            WatchRecordings();
+        }];
+        ILog(@"已启动录音监听（1s）");
+    });
+}
+
 #pragma mark - 入口
 
 static void RunOnce(NSString *reason) {
@@ -842,16 +1059,19 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v13 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v14 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
     // 不再 hook 结果页 UI：用户要真实上传的数据
     InstallDelegateHooks();
     StartViewPolling();
+    StartRecordWatch();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         RunOnce(@"启动 3s");
+        CollectSpeakText(DocsDir());
+        GenerateTTSAsync();
     });
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification

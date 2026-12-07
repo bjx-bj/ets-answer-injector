@@ -36,6 +36,8 @@ targets:
           - "Foundation"
           - "-framework"
           - "WebKit"
+          - "-framework"
+          - "AVFoundation"
 
 schemes:
   ETSInject:
