@@ -1,27 +1,25 @@
 //
-//  Tweak.m  —— ETSInject v2
+//  Tweak.m  —— ETSInject v4
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
-//  v1: 启动后扫 papers、把 paperQuest/homeworkQuest 标完成
-//  v2: 额外 hook 试卷页的 WebView，在页面加载完后注入 JS：
-//      · 把解析出的客观题答案交给页面
-//      · 按顺序尝试点选正确答案（.choose1 / .choose2）
-//      · 回落：调 etsCommon.setChooseAnswer 让结果页显示全对
-//      · 把页面结构（题号/选项/templateApp 键）回传给 native，写进日志
-//
-//  跑在 EtsStudent 自己进程里，所以 NSHomeDirectory()/Documents 就是它的数据目录，
-//  不需要 worse_query，也不需要 App Group。
+//  v1: 启动扫 papers、把 paperQuest/homeworkQuest 标完成
+//  v2: hook 试卷页 WebView，注入自动答题 JS
+//  v3: 反检测（隐藏 embedded.mobileprovision + 吞「当前APP存在异常」弹窗）
+//  v4: 不再只依赖某个 VC 的 delegate —— 遍历所有实现 delegate 的类 + 视图树轮询找 WebView
 //
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <sqlite3.h>
+#include <stdlib.h>
 
 static NSString *const kLogName = @"etsinject.log";
-static NSMutableArray<NSString *> *gAnswers;      // 顺序排列的客观题答案字母
-static NSMutableSet<NSString *> *gVisitedURLs;    // 每张卷只注入一次
+static NSMutableArray<NSString *> *gAnswers;
+static NSMutableSet<NSString *> *gVisitedURLs;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigIMPs;
 
 #pragma mark - 日志
 
@@ -113,18 +111,26 @@ static NSInteger ScanPapers(NSString *docs) {
 
 static NSArray<NSString *> *FindDatabases(NSString *docs) {
     NSMutableArray *out = [NSMutableArray array];
-    for (NSString *name in Children(docs)) {
-        NSString *path = [docs stringByAppendingPathComponent:name];
-        BOOL isDir = NO;
-        if ([[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir) {
-            for (NSString *inner in Children(path)) {
-                if ([inner hasSuffix:@".db"] || [inner hasSuffix:@".sqlite"]) {
-                    [out addObject:[path stringByAppendingPathComponent:inner]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:docs];
+    NSInteger depth = 0;
+
+    while (queue.count && depth < 3) {
+        NSMutableArray *next = [NSMutableArray array];
+        for (NSString *dir in queue) {
+            for (NSString *name in Children(dir)) {
+                NSString *path = [dir stringByAppendingPathComponent:name];
+                BOOL isDir = NO;
+                if (![fm fileExistsAtPath:path isDirectory:&isDir]) continue;
+                if (isDir) {
+                    [next addObject:path];
+                } else if ([name hasSuffix:@".db"] || [name hasSuffix:@".sqlite"] || [name hasSuffix:@".sqlite3"]) {
+                    [out addObject:path];
                 }
             }
-        } else if ([name hasSuffix:@".db"] || [name hasSuffix:@".sqlite"]) {
-            [out addObject:path];
         }
+        queue = next;
+        depth++;
     }
     return out;
 }
@@ -146,11 +152,29 @@ static NSInteger ExecIfTable(sqlite3 *db, NSString *table, NSString *sql, NSStri
     return changed;
 }
 
+static NSInteger TableRows(sqlite3 *db, NSString *table) {
+    sqlite3_stmt *stmt = NULL;
+    NSString *sql = [NSString stringWithFormat:@"SELECT count(*) FROM %@", table];
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK) return -1;
+    NSInteger n = -1;
+    if (sqlite3_step(stmt) == SQLITE_ROW) n = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return n;
+}
+
 static NSInteger MarkDatabases(NSString *docs) {
     NSInteger total = 0;
-    for (NSString *path in FindDatabases(docs)) {
+    NSArray<NSString *> *dbs = FindDatabases(docs);
+    ILog(@"数据库文件 %ld 个%@", (long)dbs.count,
+         dbs.count ? [@": " stringByAppendingString:[[dbs valueForKeyPath:@"@unionOfObjects.lastPathComponent"] componentsJoinedByString:@", "]] : @"");
+    for (NSString *path in dbs) {
         sqlite3 *db = NULL;
         if (sqlite3_open_v2(path.UTF8String, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) continue;
+        ILog(@"  %@  paperQuest=%ld homeworkQuest=%ld paperFile=%ld",
+             path.lastPathComponent,
+             (long)TableRows(db, @"paperQuest"),
+             (long)TableRows(db, @"homeworkQuest"),
+             (long)TableRows(db, @"paperFile"));
         total += ExecIfTable(db, @"paperQuest",
             @"UPDATE paperQuest SET finishTime = CAST(strftime('%s','now') AS INTEGER), "
             @"score = COALESCE(maxScore,0), "
@@ -173,12 +197,6 @@ static NSInteger MarkDatabases(NSString *docs) {
 }
 
 #pragma mark - 反检测
-//
-// E听说 启动时会读 <bundle>/embedded.mobileprovision，把里面的
-// application-identifier 和硬编码的 AUF5QKR5KP.com.ets100.ets 比对；
-// 文件不存在时它自己会走 "fail but pass: provision file is not exist" 分支。
-// 重签名后 provision 一定存在且 team 不匹配 → 弹「当前APP存在异常」。
-// 所以这里把"这个文件不存在"这个事实喂给它，另外顺手吞掉那条弹窗。
 
 static BOOL IsProvisionPath(NSString *path) {
     return [path isKindOfClass:[NSString class]] &&
@@ -218,7 +236,6 @@ static id ETSContentsAtPath(id self, SEL _cmd, NSString *path) {
     return gOrigContentsAtPath(self, _cmd, path);
 }
 
-/// 吞掉「当前APP存在异常」这类弹窗，避免挡住主流程
 static void (*gOrigPresent)(id, SEL, UIViewController *, BOOL, void (^)(void));
 static void ETSPresent(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
     @try {
@@ -249,8 +266,7 @@ static void InstallAntiDetection(void) {
     SwizzleInstance(fm, @selector(attributesOfItemAtPath:error:), (IMP)ETSAttributes, (IMP *)&gOrigAttributes);
     SwizzleInstance(fm, @selector(contentsAtPath:), (IMP)ETSContentsAtPath, (IMP *)&gOrigContentsAtPath);
 
-    Class data = [NSData class];
-    Method m = class_getClassMethod(data, @selector(dataWithContentsOfFile:));
+    Method m = class_getClassMethod([NSData class], @selector(dataWithContentsOfFile:));
     if (m) {
         gOrigDataWithContents = (void *)method_getImplementation(m);
         method_setImplementation(m, (IMP)ETSDataWithContents);
@@ -264,7 +280,6 @@ static void InstallAntiDetection(void) {
 
 #pragma mark - H5 注入
 
-/// 页面里用的自动答题脚本：返回一段 JSON 报告给 native
 static NSString *AutoAnswerScript(void) {
     NSString *answersJSON = @"[]";
     if (gAnswers.count) {
@@ -275,28 +290,20 @@ static NSString *AutoAnswerScript(void) {
     return [NSString stringWithFormat:@
         "(function(){"
         "var A = %@;"
+        "var probe = document.querySelector('.question1, .choose1, .choose2, .question1_on');"
+        "if (!probe) { return JSON.stringify({skip:'not-ready', body: (document.body?document.body.className:'').slice(0,80)}); }"
         "var r = {url: location.href, answers: A.length, clicked: 0, results: 0, qs: [], keys: [], err: null};"
         "try {"
         "  var vm = window.templateApp || {};"
         "  r.keys = Object.keys(vm).filter(function(k){return typeof vm[k] !== 'function';}).slice(0, 30);"
         "  var nodes = document.querySelectorAll('.question1, .choose1, .choose2');"
         "  r.nodes = nodes.length;"
-        // 1) 结构探针：题号 + 选项文本
         "  var seen = {};"
         "  for (var i = 0; i < nodes.length; i++) {"
         "    var n = nodes[i], host = n.closest('.question1') || n;"
         "    var id = host.id || host.getAttribute('data-id') || ('#' + i);"
         "    if (!seen[id]) { seen[id] = 1; r.qs.push({id: id, cls: n.className, txt: (host.innerText||'').replace(/\\s+/g,' ').slice(0, 60)}); }"
         "  }"
-        // 2) 结果态：页面已渲染答案时，直接改成全对
-        "  if (typeof etsCommon !== 'undefined' && etsCommon.setChooseAnswer && window.__etsScore) {"
-        "    var arr = [];"
-        "    for (var id2 in seen) {"
-        "      arr.push({number: id2.replace(/^#/, ''), score: 100, all_score: 100, stander_ans: (A[0]||'A'), user_ans: (A[0]||'A')});"
-        "    }"
-        "    try { etsCommon.setChooseAnswer(arr); r.results = arr.length; } catch(e2) { r.err = 'score:' + e2; }"
-        "  }"
-        // 3) 答题态：按顺序给每题点选答案
         "  var idx = 0;"
         "  for (var id3 in seen) {"
         "    var want = A[idx++]; if (!want) break;"
@@ -307,7 +314,7 @@ static NSString *AutoAnswerScript(void) {
         "    if (pos < 0 || pos >= opts.length) continue;"
         "    var el = opts[pos];"
         "    try {"
-        "      el.className += (el.className.indexOf('choose1') >= 0 ? ' choose1_selected' : ' choose2_selected');"
+        "      if (el.className.indexOf('choose1') >= 0) { el.className += ' choose1_selected'; } else { el.className += ' choose2_selected'; }"
         "      if (window.jQuery) { jQuery(el).trigger('click'); } else { el.click(); }"
         "      r.clicked++;"
         "    } catch(e3) { r.err = 'click:' + e3; }"
@@ -317,12 +324,9 @@ static NSString *AutoAnswerScript(void) {
         "})()", answersJSON];
 }
 
-static void ReportFromWebView(id result) {
-    if (![result isKindOfClass:[NSString class]]) {
-        ILog(@"注入结果：%@", result);
-        return;
-    }
-    ILog(@"注入结果：%@", result);
+static BOOL IsSkipResult(id result) {
+    if (![result isKindOfClass:[NSString class]]) return NO;
+    return [(NSString *)result containsString:@"not-ready"];
 }
 
 static void InjectIntoWebView(id webView) {
@@ -333,56 +337,126 @@ static void InjectIntoWebView(id webView) {
         [(WKWebView *)webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
             if (error) {
                 ILog(@"JS 错误：%@", error.localizedDescription);
-            } else {
-                ReportFromWebView(result);
+            } else if (!IsSkipResult(result)) {
+                ILog(@"注入结果：%@", result);
             }
         }];
         return;
     }
     if ([webView respondsToSelector:@selector(stringByEvaluatingJavaScriptFromString:)]) {
         id result = [(UIWebView *)webView stringByEvaluatingJavaScriptFromString:script];
-        ReportFromWebView(result);
+        if (!IsSkipResult(result)) ILog(@"注入结果：%@", result);
     }
 }
 
-/// -[PaperWebViewController webView:didFinishNavigation:]
-static void (*gOrigDidFinishNav)(id, SEL, id, id);
-static void ETSDidFinishNav(id self, SEL _cmd, id webView, id navigation) {
-    if (gOrigDidFinishNav) gOrigDidFinishNav(self, _cmd, webView, navigation);
+#pragma mark - 找 WebView：delegate 全量 hook + 视图树轮询
 
+static NSString *IMPKey(id self, SEL _cmd) {
+    return [NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+}
+
+static void InjectFromDelegate(id self, id webView) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        id wv = nil;
-        @try { wv = [self valueForKey:@"webView"]; } @catch (__unused NSException *e) {}
-        if (!wv && [webView isKindOfClass:[UIView class]]) wv = webView;
-
-        NSString *url = nil;
-        @try {
-            id u = [wv valueForKey:@"URL"];
-            if ([u isKindOfClass:[NSURL class]]) url = [(NSURL *)u absoluteString];
-            if (!url.length && [wv isKindOfClass:[WKWebView class]]) url = [(WKWebView *)wv URL].absoluteString;
-        } @catch (__unused NSException *e) {}
-        if (url.length && [gVisitedURLs containsObject:url]) return;
-        if (url.length) [gVisitedURLs addObject:url];
-
-        ILog(@"试卷页加载完成：%@", url ?: @"(unknown)");
+        id wv = webView;
+        if (![wv isKindOfClass:[UIView class]]) {
+            @try { wv = [self valueForKey:@"webView"]; } @catch (__unused NSException *e) {}
+        }
         InjectIntoWebView(wv);
     });
 }
 
-static void InstallWebViewHook(void) {
-    if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
+/// WKWebView delegate: -webView:didFinishNavigation:
+static void ETSDidFinishNav(id self, SEL _cmd, id webView, id navigation) {
+    NSValue *v = gOrigIMPs[IMPKey(self, _cmd)];
+    if (v) ((void (*)(id, SEL, id, id))[v pointerValue])(self, _cmd, webView, navigation);
+    InjectFromDelegate(self, webView);
+}
 
-    NSArray<NSString *> *classNames = @[@"PaperWebViewController", @"IFBaseWebViewController"];
-    for (NSString *name in classNames) {
-        Class cls = NSClassFromString(name);
-        if (!cls) continue;
-        SEL sel = NSSelectorFromString(@"webView:didFinishNavigation:");
-        Method m = class_getInstanceMethod(cls, sel);
-        if (!m) continue;
-        gOrigDidFinishNav = (void *)method_getImplementation(m);
-        method_setImplementation(m, (IMP)ETSDidFinishNav);
-        ILog(@"已 hook %@ webView:didFinishNavigation:", name);
+/// UIWebView delegate: -webViewDidFinishLoad:
+static void ETSDidFinishLoad(id self, SEL _cmd, id webView) {
+    NSValue *v = gOrigIMPs[IMPKey(self, _cmd)];
+    if (v) ((void (*)(id, SEL, id))[v pointerValue])(self, _cmd, webView);
+    InjectFromDelegate(self, webView);
+}
+
+static void HookOne(Class cls, SEL sel, IMP replacement, NSInteger *hooked) {
+    unsigned int mc = 0;
+    Method *list = class_copyMethodList(cls, &mc);
+    BOOL own = NO;
+    for (unsigned j = 0; j < mc; j++) {
+        if (method_getName(list[j]) == sel) { own = YES; break; }
     }
+    free(list);
+    if (!own) return;
+
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+    if (gOrigIMPs[key]) return;
+    gOrigIMPs[key] = [NSValue valueWithPointer:method_getImplementation(m)];
+    method_setImplementation(m, replacement);
+    (*hooked)++;
+}
+
+static void InstallDelegateHooks(void) {
+    if (!gOrigIMPs) gOrigIMPs = [NSMutableDictionary dictionary];
+    SEL navSel = NSSelectorFromString(@"webView:didFinishNavigation:");
+    SEL loadSel = NSSelectorFromString(@"webViewDidFinishLoad:");
+
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * count);
+    count = objc_getClassList(classes, count);
+
+    NSInteger hooked = 0;
+    for (int i = 0; i < count; i++) {
+        HookOne(classes[i], navSel, (IMP)ETSDidFinishNav, &hooked);
+        HookOne(classes[i], loadSel, (IMP)ETSDidFinishLoad, &hooked);
+    }
+    free(classes);
+    ILog(@"delegate hook：%ld 个类的方法", (long)hooked);
+}
+
+static void ScanViewTree(void) {
+    @autoreleasepool {
+        UIApplication *app = [UIApplication sharedApplication];
+        NSArray<UIWindow *> *windows = app.windows;
+        NSMutableArray<UIView *> *stack = [NSMutableArray array];
+        for (UIWindow *w in windows) [stack addObject:w];
+
+        NSInteger found = 0;
+        while (stack.count) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            if ([v isKindOfClass:[WKWebView class]] || [v isKindOfClass:[UIWebView class]]) {
+                found++;
+                NSString *url = nil;
+                if ([v isKindOfClass:[WKWebView class]]) url = [(WKWebView *)v URL].absoluteString;
+                else url = [(UIWebView *)v request].URL.absoluteString;
+                if (!url.length) url = @"(no-url)";
+                if (![gVisitedURLs containsObject:url]) {
+                    ILog(@"发现 WebView：%@", url);
+                    InjectIntoWebView(v);
+                    [gVisitedURLs addObject:url];
+                }
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+        if (found && found > 0) {
+            static NSInteger lastLogged = -1;
+            if (found != lastLogged) { ILog(@"视图树里 WebView 数量：%ld", (long)found); lastLogged = found; }
+        }
+    }
+}
+
+static void StartViewPolling(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+            ScanViewTree();
+        }];
+        ILog(@"已启动视图树轮询（2s）");
+    });
 }
 
 #pragma mark - 入口
@@ -391,6 +465,7 @@ static void RunOnce(NSString *reason) {
     @autoreleasepool {
         NSString *docs = DocsDir();
         ILog(@"==== 自动注入（%@）====", reason);
+        ILog(@"Documents = %@", docs);
         ScanPapers(docs);
         NSInteger changed = MarkDatabases(docs);
         ILog(@"本地库更新 %ld 行", (long)changed);
@@ -399,9 +474,12 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v3 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v4 已加载（pid %d）", getpid());
+    if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
+
     InstallAntiDetection();
-    InstallWebViewHook();
+    InstallDelegateHooks();
+    StartViewPolling();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         RunOnce(@"启动 3s");
