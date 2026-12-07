@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v12
+//  Tweak.m  —— ETSInject v13
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -563,6 +563,24 @@ static BOOL IsSkipResult(id result) {
     return [result isKindOfClass:[NSString class]] && [(NSString *)result containsString:@"not-ready"];
 }
 
+/// 上一页点选了几道题（TriggerPaperFlow 据此决定要不要提交）
+static int gLastClicked = 0;
+
+static void ParseClicked(id result) {
+    if (![result isKindOfClass:[NSString class]]) return;
+    NSString *text = (NSString *)result;
+    NSRange r = [text rangeOfString:@"\"clicked\":"];
+    if (r.location == NSNotFound) return;
+    NSString *rest = [text substringFromIndex:NSMaxRange(r)];
+    int value = 0;
+    for (NSUInteger i = 0; i < rest.length; i++) {
+        unichar c = [rest characterAtIndex:i];
+        if (c >= '0' && c <= '9') value = value * 10 + (c - '0');
+        else break;
+    }
+    gLastClicked = value;
+}
+
 static void InjectIntoWebView(id webView) {
     if (!webView) return;
     NSString *script = AutoAnswerScript();
@@ -570,13 +588,13 @@ static void InjectIntoWebView(id webView) {
     if ([webView respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
         [(WKWebView *)webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
             if (error) ILog(@"JS 错误：%@", error.localizedDescription);
-            else if (!IsSkipResult(result)) ILog(@"注入结果：%@", result);
+            else if (!IsSkipResult(result)) { ParseClicked(result); ILog(@"注入结果：%@", result); }
         }];
         return;
     }
     if ([webView respondsToSelector:@selector(stringByEvaluatingJavaScriptFromString:)]) {
         id result = [(UIWebView *)webView stringByEvaluatingJavaScriptFromString:script];
-        if (!IsSkipResult(result)) ILog(@"注入结果：%@", result);
+        if (!IsSkipResult(result)) { ParseClicked(result); ILog(@"注入结果：%@", result); }
     }
 }
 
@@ -630,7 +648,7 @@ static id ResolvePaperController(id from) {    UIViewController *vc = [from isKi
 
 static void TriggerPaperFlow(id delegate) {
     static int flowCount = 0;
-    if (++flowCount > 24) {
+    if (++flowCount > 60) {
         ILog(@"触发次数到上限，停止");
         return;
     }
@@ -645,15 +663,22 @@ static void TriggerPaperFlow(id delegate) {
         ILog(@"没找到 PaperViewController（提交方法无处可调）");
         return;
     }
-    ILog(@"找到 PaperViewController：%@", NSStringFromClass([paper class]));
 
-    SEL commit = NSSelectorFromString(@"paperContentViewDidPressedCommitButton");
-    if ([paper respondsToSelector:commit]) {
-        ILog(@"→ 触发提交");
-        ((void (*)(id, SEL))objc_msgSend)(paper, commit);
+    BOOL didClick = gLastClicked > 0;
+    gLastClicked = 0;
+
+    // 只有真的点中过选项才提交；口语题这类没有选项的页面直接跳过（next）
+    if (didClick) {
+        SEL commit = NSSelectorFromString(@"paperContentViewDidPressedCommitButton");
+        if ([paper respondsToSelector:commit]) {
+            ILog(@"→ 触发提交（本页点选过）");
+            ((void (*)(id, SEL))objc_msgSend)(paper, commit);
+        }
+    } else {
+        ILog(@"→ 本页没有可点选项，直接跳过");
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         for (NSString *name in @[@"paperContentViewDidPressedNextButton", @"paperContentViewDidPressedNextHtmlButton"]) {
             SEL sel = NSSelectorFromString(name);
             if ([paper respondsToSelector:sel]) {
@@ -671,14 +696,14 @@ static NSString *IMPKey(id self, SEL _cmd) {
 }
 
 static void InjectFromDelegate(id self, id webView) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         id wv = webView;
         if (![wv isKindOfClass:[UIView class]]) {
             @try { wv = [self valueForKey:@"webView"]; } @catch (__unused NSException *e) {}
         }
         InjectIntoWebView(wv);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             TriggerPaperFlow(self);
         });
     });
@@ -753,7 +778,7 @@ static void ScanViewTree(void) {
                     ILog(@"发现 WebView：%@", url);
                     InjectIntoWebView(v);
                     [gVisitedURLs addObject:url];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         TriggerPaperFlow(v);
                     });
                 }
@@ -766,7 +791,7 @@ static void ScanViewTree(void) {
 static void StartViewPolling(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *timer) {
             ScanViewTree();
         }];
         ILog(@"已启动视图树轮询（2s）");
@@ -817,11 +842,11 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v12 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v13 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
-    InstallResultHooks();
+    // 不再 hook 结果页 UI：用户要真实上传的数据
     InstallDelegateHooks();
     StartViewPolling();
 
