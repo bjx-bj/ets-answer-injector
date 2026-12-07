@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v10
+//  Tweak.m  —— ETSInject v11
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -332,12 +332,52 @@ static void DumpRealm(void) {
                 NSString *pn = ((id (*)(id, SEL))objc_msgSend)(p, @selector(name));
                 if (pn.length) [props addObject:pn];
             }
-            id results = ((id (*)(id, SEL, id))objc_msgSend)(realm, @selector(objectsWithClassName:), name);
-            count = [NSString stringWithFormat:@"%lu", (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(results, @selector(count))];
+            // Realm 没有 -objectsWithClassName:，走 +[RLMObject allObjectsInRealm:]
+            Class modelCls = NSClassFromString(name);
+            id results = nil;
+            if ([modelCls respondsToSelector:@selector(allObjectsInRealm:)]) {
+                results = ((id (*)(id, SEL, id))objc_msgSend)((id)modelCls, @selector(allObjectsInRealm:), realm);
+                count = [NSString stringWithFormat:@"%lu", (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(results, @selector(count))];
+            } else {
+                count = @"no-allObjects";
+            }
         } @catch (NSException *e) {
             count = [@"err:" stringByAppendingString:e.reason ?: @"?"];
         }
         ILog(@"  realm.%@ [%@] 字段：%@", name ?: @"?", count, [props componentsJoinedByString:@","]);
+    }
+}
+
+/// 用户目录（32 位 hex）里到底有什么 —— xml/record 有没有作答
+static void DumpUserDir(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in Children(DocsDir())) {
+        BOOL isHex = (name.length == 32);
+        for (NSUInteger i = 0; isHex && i < name.length; i++) {
+            unichar c = [name characterAtIndex:i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) isHex = NO;
+        }
+        if (!isHex) continue;
+
+        NSString *dir = [DocsDir() stringByAppendingPathComponent:name];
+        ILog(@"用户目录 %@：", name);
+        for (NSString *sub in Children(dir)) {
+            NSString *path = [dir stringByAppendingPathComponent:sub];
+            BOOL isDir = NO;
+            [fm fileExistsAtPath:path isDirectory:&isDir];
+            if (isDir) {
+                NSArray *files = Children(path);
+                ILog(@"  %@/：%lu 个  %@", sub, (unsigned long)files.count,
+                     [[files subarrayWithRange:NSMakeRange(0, MIN(files.count, 6))] componentsJoinedByString:@","]);
+            } else {
+                NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
+                ILog(@"  %@（%llu B）", sub, [attr[NSFileSize] unsignedLongLongValue]);
+            }
+        }
     }
 }
 
@@ -711,12 +751,39 @@ static void StartViewPolling(void) {
     });
 }
 
+#pragma mark - 结果页：强制显示满分
+
+static void (*gOrigReloadScore)(id, SEL, id, id, id);
+static void ETSReloadScore(id self, SEL _cmd, id score, id total, id scale) {
+    ILog(@"结果页 reloadScore：原 %@ / 总 %@ → 改成满分", score, total);
+    id newScore = total ?: score;
+    if (gOrigReloadScore) gOrigReloadScore(self, _cmd, newScore, total, scale);
+}
+
+static void InstallResultHooks(void) {
+    Class cls = NSClassFromString(@"PaperResultBaseViewController");
+    if (!cls) {
+        ILog(@"没有 PaperResultBaseViewController");
+        return;
+    }
+    SEL sel = NSSelectorFromString(@"reloadScore:totalScore:scaleScore:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        ILog(@"没有 reloadScore:totalScore:scaleScore:");
+        return;
+    }
+    gOrigReloadScore = (void *)method_getImplementation(m);
+    method_setImplementation(m, (IMP)ETSReloadScore);
+    ILog(@"已 hook 结果页 reloadScore:totalScore:scaleScore:");
+}
+
 #pragma mark - 入口
 
 static void RunOnce(NSString *reason) {
     @autoreleasepool {
         ILog(@"==== 自动注入（%@）====", reason);
         DumpStorage();
+        DumpUserDir();
         DumpRealm();
         ScanPapers(DocsDir());
         MarkDatabases();
@@ -725,10 +792,11 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v10 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v11 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
+    InstallResultHooks();
     InstallDelegateHooks();
     StartViewPolling();
 
