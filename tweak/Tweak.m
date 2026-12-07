@@ -24,6 +24,7 @@ static NSString *const kLogName = @"etsinject.log";
 static NSMutableDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *gAnswerMap;  // stid -> {xt -> letter}
 static NSMutableSet<NSString *> *gVisitedURLs;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigIMPs;
+static NSString *gCurrentStid;   // 最近一页的 stid（选择题页与口语题页都会更新）
 
 #pragma mark - 日志
 
@@ -856,7 +857,6 @@ static void InstallResultHooks(void) {
 
 static NSMutableDictionary<NSString *, NSString *> *gSpeakText;   // stid -> 要念的文本
 static NSMutableDictionary<NSString *, NSString *> *gTTSFiles;    // stid -> wav 路径
-static NSString *gCurrentStid;                                     // 最近一页的 stid
 
 static NSString *TTSDir(void) {
     NSString *dir = [DocsDir() stringByAppendingPathComponent:@"tts"];
@@ -901,15 +901,16 @@ static BOOL SynthesizeToFile(NSString *text, NSString *path) {
     __block BOOL ok = NO;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
-    [synth writeUtterance:utterance toBufferCallback:^(AVAudioPCMBuffer *buffer) {
+    [synth writeUtterance:utterance toBufferCallback:^(AVAudioBuffer *buffer) {
         if (!buffer) { ok = pcm.length > 0; dispatch_semaphore_signal(sem); return; }
-        sampleRate = buffer.format.sampleRate;
-        channels = (int)buffer.format.channelCount;
-        if (buffer.int16ChannelData) {
-            [pcm appendBytes:buffer.int16ChannelData[0] length:buffer.frameLength * 2];
-        } else if (buffer.floatChannelData) {
-            float *src = buffer.floatChannelData[0];
-            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+        AVAudioPCMBuffer *pcmBuffer = (AVAudioPCMBuffer *)buffer;
+        sampleRate = pcmBuffer.format.sampleRate;
+        channels = (int)pcmBuffer.format.channelCount;
+        if (pcmBuffer.int16ChannelData) {
+            [pcm appendBytes:pcmBuffer.int16ChannelData[0] length:pcmBuffer.frameLength * 2];
+        } else if (pcmBuffer.floatChannelData) {
+            float *src = pcmBuffer.floatChannelData[0];
+            for (AVAudioFrameCount i = 0; i < pcmBuffer.frameLength; i++) {
                 int16_t s = (int16_t)(MAX(-1.0f, MIN(1.0f, src[i])) * 32767);
                 [pcm appendBytes:&s length:2];
             }
