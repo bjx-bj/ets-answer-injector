@@ -1,5 +1,5 @@
 //
-//  Tweak.m  —— ETSInject v11
+//  Tweak.m  —— ETSInject v12
 //  注入到 E听说中学（com.ets100.ets）进程内运行。
 //
 //  v6 依据真机日志修正了三件事：
@@ -602,8 +602,21 @@ static id FindInStack(UIViewController *vc) {
     return FindInStack(vc.presentedViewController);
 }
 
-static id ResolvePaperController(id from) {
-    UIViewController *vc = [from isKindOfClass:[UIViewController class]] ? (UIViewController *)from : nil;
+/// 结果页 / 结束页是否已经在最上层 —— 到了就别再调 next，否则踩已释放的 model
+static BOOL IsResultPageVisible(void) {
+    UIViewController *top = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.isKeyWindow) { top = w.rootViewController; break; }
+    }
+    if (!top) top = [UIApplication sharedApplication].windows.firstObject.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if ([top isKindOfClass:[UINavigationController class]]) top = ((UINavigationController *)top).topViewController;
+    if (!top) return NO;
+    NSString *cls = NSStringFromClass([top class]);
+    return [cls containsString:@"Result"] || [cls containsString:@"Finish"];
+}
+
+static id ResolvePaperController(id from) {    UIViewController *vc = [from isKindOfClass:[UIViewController class]] ? (UIViewController *)from : nil;
     while (vc) {
         if ([vc respondsToSelector:@selector(paperContentViewDidPressedCommitButton)]) return vc;
         vc = vc.parentViewController;
@@ -616,6 +629,15 @@ static id ResolvePaperController(id from) {
 }
 
 static void TriggerPaperFlow(id delegate) {
+    static int flowCount = 0;
+    if (++flowCount > 24) {
+        ILog(@"触发次数到上限，停止");
+        return;
+    }
+    if (IsResultPageVisible()) {
+        ILog(@"已在结果页，停止触发");
+        return;
+    }
     MarkDatabases();
 
     id paper = ResolvePaperController(delegate);
@@ -752,12 +774,15 @@ static void StartViewPolling(void) {
 }
 
 #pragma mark - 结果页：强制显示满分
+//
+// 注意签名：reloadScore:totalScore:scaleScore: 的 type encoding 是
+//   v40@0:8d16d24d32  —— 三个参数都是 double！
+// v11 用 id 传参直接把 double 当指针用了，结果页一出现就崩。
 
-static void (*gOrigReloadScore)(id, SEL, id, id, id);
-static void ETSReloadScore(id self, SEL _cmd, id score, id total, id scale) {
-    ILog(@"结果页 reloadScore：原 %@ / 总 %@ → 改成满分", score, total);
-    id newScore = total ?: score;
-    if (gOrigReloadScore) gOrigReloadScore(self, _cmd, newScore, total, scale);
+static void (*gOrigReloadScore)(id, SEL, double, double, double);
+static void ETSReloadScore(id self, SEL _cmd, double score, double total, double scale) {
+    ILog(@"结果页 reloadScore：原 %.1f / 总 %.1f → 改成满分", score, total);
+    if (gOrigReloadScore) gOrigReloadScore(self, _cmd, total, total, scale);
 }
 
 static void InstallResultHooks(void) {
@@ -792,7 +817,7 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v11 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v12 已加载（pid %d）", getpid());
     if (!gVisitedURLs) gVisitedURLs = [NSMutableSet set];
 
     InstallAntiDetection();
