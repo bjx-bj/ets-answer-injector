@@ -1,0 +1,57 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'tweak/**'
+      - '.github/workflows/build-dylib.yml'
+  workflow_dispatch:
+
+jobs:
+  dylib:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: Generate project
+        working-directory: tweak
+        run: xcodegen generate
+
+      - name: Build
+        working-directory: tweak
+        run: |
+          set -o pipefail
+          if ! xcodebuild \
+            -project ETSInject.xcodeproj \
+            -scheme ETSInject \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build > build.log 2>&1; then
+            grep -nE "error:|fatal error" build.log | head -30 || true
+            tail -n 60 build.log
+            exit 1
+          fi
+          ls -l build/Build/Products/Release-iphoneos/
+
+      - name: Package dylib
+        working-directory: tweak
+        run: |
+          SRC=$(ls build/Build/Products/Release-iphoneos/*.dylib | head -1)
+          cp "$SRC" ETSInject.dylib
+          otool -D ETSInject.dylib || true
+          otool -L ETSInject.dylib | head -10
+          lipo -info ETSInject.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ETSInject-dylib
+          path: tweak/ETSInject.dylib
+          if-no-files-found: error

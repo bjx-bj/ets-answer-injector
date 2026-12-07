@@ -1,0 +1,42 @@
+name: ETSInject
+
+options:
+  bundleIdPrefix: com.ets.inject
+  deploymentTarget:
+    iOS: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+
+targets:
+  ETSInject:
+    type: library.dynamic
+    platform: iOS
+    sources:
+      - path: Tweak.m
+    settings:
+      base:
+        PRODUCT_NAME: ETSInject
+        PRODUCT_BUNDLE_IDENTIFIER: com.ets.inject.dylib
+        GENERATE_INFOPLIST_FILE: YES
+        INSTALL_PATH: "@executable_path/Frameworks"
+        DYLIB_INSTALL_NAME_BASE: "@executable_path/Frameworks"
+        LD_DYLIB_INSTALL_NAME: "@executable_path/Frameworks/ETSInject.dylib"
+        EXECUTABLE_PREFIX: ""
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
+        OTHER_LDFLAGS:
+          - "-lsqlite3"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "Foundation"
+
+schemes:
+  ETSInject:
+    build:
+      targets:
+        ETSInject: all
