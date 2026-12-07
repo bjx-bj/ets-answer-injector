@@ -172,6 +172,96 @@ static NSInteger MarkDatabases(NSString *docs) {
     return total;
 }
 
+#pragma mark - 反检测
+//
+// E听说 启动时会读 <bundle>/embedded.mobileprovision，把里面的
+// application-identifier 和硬编码的 AUF5QKR5KP.com.ets100.ets 比对；
+// 文件不存在时它自己会走 "fail but pass: provision file is not exist" 分支。
+// 重签名后 provision 一定存在且 team 不匹配 → 弹「当前APP存在异常」。
+// 所以这里把"这个文件不存在"这个事实喂给它，另外顺手吞掉那条弹窗。
+
+static BOOL IsProvisionPath(NSString *path) {
+    return [path isKindOfClass:[NSString class]] &&
+           [path.lastPathComponent isEqualToString:@"embedded.mobileprovision"];
+}
+
+static BOOL (*gOrigFileExists)(id, SEL, NSString *);
+static BOOL ETSFileExists(id self, SEL _cmd, NSString *path) {
+    if (IsProvisionPath(path)) {
+        ILog(@"拦截 fileExistsAtPath: %@", path.lastPathComponent);
+        return NO;
+    }
+    return gOrigFileExists(self, _cmd, path);
+}
+
+static id (*gOrigAttributes)(id, SEL, NSString *, NSError **);
+static id ETSAttributes(id self, SEL _cmd, NSString *path, NSError **error) {
+    if (IsProvisionPath(path)) {
+        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:260 userInfo:nil];
+        return nil;
+    }
+    return gOrigAttributes(self, _cmd, path, error);
+}
+
+static id (*gOrigDataWithContents)(id, SEL, NSString *);
+static id ETSDataWithContents(id self, SEL _cmd, NSString *path) {
+    if (IsProvisionPath(path)) {
+        ILog(@"拦截 dataWithContentsOfFile: %@", path.lastPathComponent);
+        return nil;
+    }
+    return gOrigDataWithContents(self, _cmd, path);
+}
+
+static id (*gOrigContentsAtPath)(id, SEL, NSString *);
+static id ETSContentsAtPath(id self, SEL _cmd, NSString *path) {
+    if (IsProvisionPath(path)) return nil;
+    return gOrigContentsAtPath(self, _cmd, path);
+}
+
+/// 吞掉「当前APP存在异常」这类弹窗，避免挡住主流程
+static void (*gOrigPresent)(id, SEL, UIViewController *, BOOL, void (^)(void));
+static void ETSPresent(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    @try {
+        if ([vc isKindOfClass:[UIAlertController class]]) {
+            UIAlertController *alert = (UIAlertController *)vc;
+            NSString *text = [NSString stringWithFormat:@"%@ %@", alert.title ?: @"", alert.message ?: @""];
+            if ([text containsString:@"存在异常"] || [text containsString:@"卸载后到应用市场"]) {
+                ILog(@"已拦截弹窗：%@", text);
+                if (completion) completion();
+                return;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    gOrigPresent(self, _cmd, vc, animated, completion);
+}
+
+static void SwizzleInstance(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
+    if (!cls || !sel) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    if (outOrig) *outOrig = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+}
+
+static void InstallAntiDetection(void) {
+    Class fm = [NSFileManager class];
+    SwizzleInstance(fm, @selector(fileExistsAtPath:), (IMP)ETSFileExists, (IMP *)&gOrigFileExists);
+    SwizzleInstance(fm, @selector(attributesOfItemAtPath:error:), (IMP)ETSAttributes, (IMP *)&gOrigAttributes);
+    SwizzleInstance(fm, @selector(contentsAtPath:), (IMP)ETSContentsAtPath, (IMP *)&gOrigContentsAtPath);
+
+    Class data = [NSData class];
+    Method m = class_getClassMethod(data, @selector(dataWithContentsOfFile:));
+    if (m) {
+        gOrigDataWithContents = (void *)method_getImplementation(m);
+        method_setImplementation(m, (IMP)ETSDataWithContents);
+    }
+
+    SwizzleInstance([UIViewController class], @selector(presentViewController:animated:completion:),
+                    (IMP)ETSPresent, (IMP *)&gOrigPresent);
+
+    ILog(@"已安装反检测 hook（provision / 异常弹窗）");
+}
+
 #pragma mark - H5 注入
 
 /// 页面里用的自动答题脚本：返回一段 JSON 报告给 native
@@ -309,7 +399,8 @@ static void RunOnce(NSString *reason) {
 
 __attribute__((constructor))
 static void ETSInjectInit(void) {
-    ILog(@"ETSInject v2 已加载（pid %d）", getpid());
+    ILog(@"ETSInject v3 已加载（pid %d）", getpid());
+    InstallAntiDetection();
     InstallWebViewHook();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
