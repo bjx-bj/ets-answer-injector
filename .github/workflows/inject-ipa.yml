@@ -6,34 +6,52 @@ on:
       base_url:
         description: 'base ipa url'
         required: false
-        default: 'https://github.com/bjx-bj/ets-answer-injector/releases/download/base-ipa/EtsStudent-8.0.5-base.ipa'
-      dylib_url:
-        description: 'dylib url'
-        required: false
-        default: 'https://github.com/bjx-bj/ets-answer-injector/releases/download/dylib-2/ETSInject.dylib'
+        default: 'https://github.com/bjx-bj/ets-answer-injector/releases/download/base-ipa/E._8.0.5.ipa'
 
 jobs:
   inject:
     runs-on: macos-15
     steps:
-      - name: Fetch base ipa + dylib
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install xcodegen optool ldid
+          xcodebuild -version
+
+      - name: Build dylib
+        working-directory: tweak
+        run: |
+          set -o pipefail
+          xcodegen generate
+          if ! xcodebuild -project ETSInject.xcodeproj -scheme ETSInject \
+               -configuration Release -sdk iphoneos -derivedDataPath build \
+               CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+               build > build.log 2>&1; then
+            grep -nE "error:|fatal error" build.log | head -30 || true
+            tail -n 60 build.log
+            exit 1
+          fi
+          SRC=$(ls build/Build/Products/Release-iphoneos/*.dylib | head -1)
+          cp "$SRC" ../ETSInject.dylib
+          lipo -info ../ETSInject.dylib
+          otool -D ../ETSInject.dylib || true
+
+      - name: Fetch base ipa
         run: |
           set -euo pipefail
-          curl -fL --retry 3 -o base.ipa "${{ inputs.base_url }}"
-          curl -fL --retry 3 -o ETSInject.dylib "${{ inputs.dylib_url }}"
-          ls -lh base.ipa ETSInject.dylib
-          file ETSInject.dylib
-
-      - name: Install tools
-        run: brew install optool ldid
+          curl -fL --retry 5 --retry-delay 3 -o base.ipa "${{ inputs.base_url }}"
+          ls -lh base.ipa
+          file base.ipa
 
       - name: Unpack
         run: |
+          set -euo pipefail
           mkdir -p work
           unzip -q base.ipa -d work
           APP=work/Payload/EtsStudent.app
           test -d "$APP"
-          ls "$APP" | head -20
+          ls "$APP" | head -25
 
       - name: Inject dylib
         run: |
@@ -45,21 +63,22 @@ jobs:
           otool -L "$EXEC" | grep -i ETSInject
           mkdir -p "$APP/Frameworks"
           cp ETSInject.dylib "$APP/Frameworks/ETSInject.dylib"
+          rm -f "$EXEC.orig"
 
-      - name: Sign
+      - name: Sign (ad-hoc)
         run: |
           set -euo pipefail
           APP=work/Payload/EtsStudent.app
-          ldid -S "$APP/Frameworks/ETSInject.dylib" || codesign -f -s - "$APP/Frameworks/ETSInject.dylib"
-          # 保留原 entitlements 的 ad-hoc 重签；Sideloadly/AltStore 安装时会再签一次
+          ldid -S "$APP/Frameworks/ETSInject.dylib" || true
+          codesign -f -s - "$APP/Frameworks/ETSInject.dylib" || true
           codesign -f -s - --deep "$APP" || ldid -S "$APP"
-          codesign -dv "$APP" 2>&1 | head -5 || true
+          echo "---- entitlements ----"
+          codesign -d --entitlements :- "$APP" 2>&1 | head -20 || true
 
       - name: Repackage
         run: |
           set -euo pipefail
           cd work
-          rm -rf Payload/EtsStudent.app/EtsStudent.orig
           zip -qry ../EtsStudent-injected.ipa Payload
           cd ..
           ls -lh EtsStudent-injected.ipa
