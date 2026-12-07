@@ -266,7 +266,11 @@ static void ETSDidFinishNav(id self, SEL _cmd, id webView, id navigation) {
         if (!wv && [webView isKindOfClass:[UIView class]]) wv = webView;
 
         NSString *url = nil;
-        @try { url = [wv valueForKey:@"URL"].absoluteString ?: [wv valueForKey:@"request.URL.absoluteString"]; } @catch (__unused NSException *e) {}
+        @try {
+            id u = [wv valueForKey:@"URL"];
+            if ([u isKindOfClass:[NSURL class]]) url = [(NSURL *)u absoluteString];
+            if (!url.length && [wv isKindOfClass:[WKWebView class]]) url = [(WKWebView *)wv URL].absoluteString;
+        } @catch (__unused NSException *e) {}
         if (url.length && [gVisitedURLs containsObject:url]) return;
         if (url.length) [gVisitedURLs addObject:url];
 
